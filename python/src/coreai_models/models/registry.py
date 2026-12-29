@@ -5,8 +5,10 @@
 
 """Model registry mapping HuggingFace model_type to model classes."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import torch.nn as nn
 
@@ -78,6 +80,34 @@ def _register_novel_configs() -> None:
             AutoConfig.register("muse_glimmer", _MuseGlimmerConfig)
             AutoConfig.register("muse_glimmer_text", _MuseGlimmerTextConfig)
             AutoConfig.register("muse_glimmer_assistant", _MuseGlimmerAssistantConfig)
+
+        if "qwen4_moe" not in CONFIG_MAPPING_NAMES:
+            # Qwen4-MoE needs transformers >= 5.26. Only the text config is read; its fields
+            # become attributes as they are, so a checkpoint's config.json must set them all.
+            class _Qwen4MoeTextConfig(PretrainedConfig):
+                model_type = "qwen4_moe_text"
+
+                def __init__(self, **kwargs):
+                    # Checkpoints saved by transformers >= 5.26 name the attention layers
+                    # `indexed_attention`, which this transformers' validator rejects.
+                    if "layer_types" in kwargs:
+                        kwargs["layer_types"] = [
+                            "full_attention" if t == "indexed_attention" else t
+                            for t in kwargs["layer_types"]
+                        ]
+                    super().__init__(**kwargs)
+
+            class _Qwen4MoeConfig(PretrainedConfig):
+                model_type = "qwen4_moe"
+
+                def __init__(self, text_config=None, **kwargs):
+                    super().__init__(**kwargs)
+                    if text_config is None or isinstance(text_config, dict):
+                        text_config = _Qwen4MoeTextConfig(**(text_config or {}))
+                    self.text_config = text_config
+
+            AutoConfig.register("qwen4_moe", _Qwen4MoeConfig)
+            AutoConfig.register("qwen4_moe_text", _Qwen4MoeTextConfig)
     except Exception:
         pass
 
@@ -103,12 +133,24 @@ class ModelEntry:
     # tokenizer (e.g. a drafter that shares one with its target model), set
     # this to the HF model ID that carries the tokenizer.
     tokenizer_model_id: str | None = None
+    # Subfolder of the checkpoint to load the tokenizer from, when the top-level one needs
+    # `trust_remote_code` (Qwen4 ships a tiktoken tokenizer there and a plain
+    # `tokenizer.json` + chat template in `tokenizer-compat/`).
+    tokenizer_subfolder: str | None = None
+    # iOS models that export through their own script rather than `coreai.llm.export` (the
+    # `ios_class` then serves evaluation only). `coreai.llm.export --variant iOS` refuses
+    # them up front and points at the script.
+    ios_export_script: str | None = None
     # Speculative decoding: drafter model class, HF checkpoint, and runtime config.
     # When all three are set, ``--with-drafter`` exports the drafter alongside the
     # target into the same bundle.
     drafter_class: type[nn.Module] | None = None
     drafter_model_id: str | None = None
     drafter_config: dict | None = None
+    # Extra model-specific fields of metadata.json's ``language`` block, built at export
+    # time from ``(model_id_or_path, hf_config)`` (e.g. HybridAgent's ``latent_reasoning``);
+    # the first argument is resolved through the export backend (``hub.resolve_local``).
+    language_metadata: Callable[[str, Any], dict[str, Any]] | None = None
 
 
 @lru_cache(maxsize=1)
@@ -118,10 +160,15 @@ def _get_registry() -> dict[str, ModelEntry]:
     from coreai_models.models.ios.olmo2 import Olmo2ForCausalLMForiOS
     from coreai_models.models.ios.qwen2 import Qwen2ForCausalLMForiOS
     from coreai_models.models.ios.qwen3 import Qwen3ForCausalLMForiOS
+    from coreai_models.models.ios.qwen3_5 import Qwen3_5ForCausalLMForiOS
     from coreai_models.models.macos.diffusion_gemma import DiffusionGemmaEncoder
     from coreai_models.models.macos.gemma3_text import Gemma3ForCausalLM
     from coreai_models.models.macos.gemma3n import Gemma3nForCausalLM
     from coreai_models.models.macos.gpt_oss import GptOssForCausalLM
+    from coreai_models.models.macos.hybridagent import HybridAgentForCausalLM
+    from coreai_models.models.macos.hybridagent_latent_reasoning import (
+        latent_reasoning_language_metadata,
+    )
     from coreai_models.models.macos.mistral import MistralForCausalLM
     from coreai_models.models.macos.mixtral import MixtralForCausalLM
     from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
@@ -135,6 +182,7 @@ def _get_registry() -> dict[str, ModelEntry]:
     from coreai_models.models.macos.qwen3_vl import (
         Qwen3VLForCausalLM,
     )
+    from coreai_models.models.macos.qwen4 import Qwen4ForCausalLM, qwen4_language_metadata
 
     return {
         "diffusion_gemma_text": ModelEntry(
@@ -153,6 +201,13 @@ def _get_registry() -> dict[str, ModelEntry]:
         ),
         "gpt_oss": ModelEntry(
             macos_class=GptOssForCausalLM,
+        ),
+        # HybridAgent: Qwen3 backbone + HybridLink latent adapter. The checkpoint reports
+        # model_type "qwen3", so it is selected via `model_type_override="hybridagent"`.
+        # Its bundle declares `language.latent_reasoning` for the Swift latent runner.
+        "hybridagent": ModelEntry(
+            macos_class=HybridAgentForCausalLM,
+            language_metadata=latent_reasoning_language_metadata,
         ),
         "mistral": ModelEntry(
             macos_class=MistralForCausalLM,
@@ -198,6 +253,8 @@ def _get_registry() -> dict[str, ModelEntry]:
         # Both checkpoints wrap the decoder under `text_config` / `model.language_model.`.
         "qwen3_5": ModelEntry(
             macos_class=Qwen3_5ForCausalLM,
+            ios_class=Qwen3_5ForCausalLMForiOS,
+            ios_export_script="models/qwen3_5/export.py",
             hf_config_attr="text_config",
             hf_state_dict_prefix="model.language_model.",
         ),
@@ -205,6 +262,16 @@ def _get_registry() -> dict[str, ModelEntry]:
             macos_class=Qwen3_5ForCausalLM,
             hf_config_attr="text_config",
             hf_state_dict_prefix="model.language_model.",
+        ),
+        # Qwen4-MoE: the Qwen3.5-MoE stack plus hyper-connections and an n-gram PLE layer, with
+        # dense attention (see qwen4.py).
+        "qwen4_moe": ModelEntry(
+            macos_class=Qwen4ForCausalLM,
+            hf_config_attr="text_config",
+            hf_state_dict_prefix="model.language_model.",
+            tokenizer_subfolder="tokenizer-compat",
+            # The prefill chunk defaults and the n-gram hash constants for `ngram_ids`.
+            language_metadata=qwen4_language_metadata,
         ),
         # Qwen3-VL: vision-language model.
         # macos_class = standard text decoder (input_ids, for text-only use).

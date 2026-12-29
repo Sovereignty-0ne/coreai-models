@@ -85,6 +85,16 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "family. Source: https://huggingface.co/Qwen/Qwen3-8B"
         ),
     ),
+    "togethercomputer/HybridAgent-8B-Agentic": AIModelMetadataFields(
+        author="Together AI",
+        license="MIT",
+        model_description=(
+            "HybridAgent-8B-Agentic is a Qwen3-8B based tool-using agent that "
+            "interleaves text reasoning with latent steps fed back through a "
+            "HybridLink adapter. "
+            "Source: https://huggingface.co/togethercomputer/HybridAgent-8B-Agentic"
+        ),
+    ),
     "Qwen/Qwen3-Coder-30B-A3B-Instruct": AIModelMetadataFields(
         author="Qwen Team",
         license="Apache-2.0",
@@ -197,6 +207,20 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/Qwen/Qwen3.8-27B"
         ),
     ),
+    "Qwen/Qwen4-35B-A3B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen4-35B-A3B is a 35B-parameter mixture-of-experts causal language "
+            "model from the Qwen4 family with 3B active parameters per token, "
+            "using a hybrid decoder that interleaves full attention with gated "
+            "delta-net layers, plus hyper-connections and an n-gram per-layer "
+            "embedding. "
+            "This export replaces the reference's sparse attention with dense attention, so "
+            "its outputs can differ from the reference past 2,051 tokens. "
+            "Source: https://huggingface.co/Qwen/Qwen4-35B-A3B"
+        ),
+    ),
     "google/gemma-3-4b-it": AIModelMetadataFields(
         author="Gemma Team",
         license="Gemma Terms of Use",
@@ -249,6 +273,30 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Gemma 4 E4B IT is a ~8B-parameter instruction-tuned on-device model from "
             "Google's Gemma 4 family using Per-Layer Embeddings; this export targets the "
             "text decoder. Source: https://huggingface.co/google/gemma-4-E4B-it"
+        ),
+    ),
+    "google/gemma-4-E2B-it-qat-mobile-transformers": AIModelMetadataFields(
+        author="Google DeepMind",
+        license="Apache-2.0",
+        model_description=(
+            "Gemma 4 E2B IT QAT is a ~5B-parameter instruction-tuned on-device model from "
+            "Google's Gemma 4 family using Per-Layer Embeddings, trained with quantization-aware "
+            "training; this export targets the text decoder and keeps the checkpoint's own "
+            "quantized weights and, unless exported weights-only, its static INT8 activation "
+            "quantization. "
+            "Source: https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers"
+        ),
+    ),
+    "google/gemma-4-E4B-it-qat-mobile-transformers": AIModelMetadataFields(
+        author="Google DeepMind",
+        license="Apache-2.0",
+        model_description=(
+            "Gemma 4 E4B IT QAT is a ~8B-parameter instruction-tuned on-device model from "
+            "Google's Gemma 4 family using Per-Layer Embeddings, trained with quantization-aware "
+            "training; this export targets the text decoder and keeps the checkpoint's own "
+            "quantized weights and, unless exported weights-only, its static INT8 activation "
+            "quantization. "
+            "Source: https://huggingface.co/google/gemma-4-E4B-it-qat-mobile-transformers"
         ),
     ),
     "mistralai/Mistral-7B-Instruct-v0.3": AIModelMetadataFields(
@@ -354,6 +402,43 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct"
         ),
     ),
+    "PaddlePaddle/PaddleOCR-VL-1.6": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PaddleOCR-VL-1.6 is a 0.9B-parameter vision-language model that recognizes "
+            "text, tables, formulas and charts in document regions. "
+            "Source: https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6"
+        ),
+    ),
+    "PaddlePaddle/PaddleOCR-VL-1.8": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PaddleOCR-VL-1.8 is a 0.9B-parameter vision-language model that recognizes "
+            "text, tables, formulas and charts in document regions, with the 1.6 "
+            "architecture and updated weights. "
+            "Source: https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8"
+        ),
+    ),
+    # ---- Document layout ----
+    "PaddlePaddle/PP-DocLayoutV3_safetensors": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PP-DocLayoutV3 detects document layout regions and their reading order. "
+            "Source: https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors"
+        ),
+    ),
+    "PaddlePaddle/PP-DocLayoutV4_safetensors": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PP-DocLayoutV4 detects document layout regions as quadrilaterals, with "
+            "their reading order. "
+            "Source: https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors"
+        ),
+    ),
     # ---- Diffusion ----
     "black-forest-labs/FLUX.2-klein-4B": AIModelMetadataFields(
         author="Black Forest Labs",
@@ -438,6 +523,15 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Qwen3-Embedding-0.6B is a multilingual text embedding model from the Qwen3 family "
             "producing 1024-d L2-normalized vectors (Matryoshka prefixes down to 32) from the "
             "last token. Source: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"
+        ),
+    ),
+    "fastino/GLiNER2.5-Decide": AIModelMetadataFields(
+        author="Fastino AI",
+        license="Apache-2.0",
+        model_description=(
+            "GLiNER2.5-Decide is an English zero-shot decision model on a DeBERTa-v3-large "
+            "encoder: given a text and caller-named tasks and labels, one forward pass returns a "
+            "logit per label. Source: https://huggingface.co/fastino/GLiNER2.5-Decide"
         ),
     ),
 }

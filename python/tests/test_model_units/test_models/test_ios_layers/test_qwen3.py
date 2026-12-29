@@ -258,6 +258,42 @@ class TestNEQwen3ForCausalLM:
         # Embedding table should exist under load_embeddings
         assert "load_embeddings.embedding_table" in sd
 
+    def test_attention_bias_matches_hf(self):
+        """attention_bias=True keeps q/k/v/o biases and matches HF logits."""
+        torch.manual_seed(0)
+        seq_len = 8
+        max_seq = 32
+        hf_config = _make_hf_qwen3_config(num_hidden_layers=2, max_position_embeddings=max_seq)
+        hf_config.attention_bias = True
+        ne_config = _make_ne_qwen3_config(num_hidden_layers=2, max_position_embeddings=max_seq)
+        ne_config.attention_bias = True
+
+        hf_model = HFQwen3ForCausalLM(hf_config).to(torch.float32).eval()
+        with torch.no_grad():
+            for name, param in hf_model.named_parameters():
+                if name.endswith(".bias") and "self_attn" in name:
+                    param.normal_(0, 0.5)
+
+        sd = dict(hf_model.state_dict())
+        ne_model = Qwen3ForCausalLMForiOS(
+            ne_config, model_device="cpu", disable_embedding_quantization=True
+        )
+        ne_model.to(torch.float32).eval()
+        ne_model._mutate_state_dict(sd)
+        ne_model.load_state_dict(sd, assign=True, strict=True)
+
+        input_ids = torch.randint(0, 100, (1, seq_len))
+        position_ids = torch.arange(seq_len, dtype=torch.int32).unsqueeze(0)
+        in_step = torch.tensor([0], dtype=torch.int32)
+        causal_mask = _make_ne_causal_mask(seq_len, max_seq)
+        k_cache, v_cache = KVCacheHandler.get_kv_cache_from_hf(ne_config, dtype=torch.float32)
+
+        with torch.no_grad():
+            ne_out = ne_model(input_ids, position_ids, in_step, causal_mask, k_cache, v_cache)
+            hf_out = hf_model(input_ids=input_ids, position_ids=position_ids.long())
+
+        torch.testing.assert_close(ne_out.squeeze(1), hf_out.logits, atol=1e-5, rtol=1e-5)
+
 
 @pytest.fixture
 def base_qwen3_config():
@@ -555,3 +591,11 @@ class TestQwen3iOSForCausalLM(ForCausalLMTestBase):
     _toy_model_id = "yujiepan/qwen3-tiny-random"
     _model_class = Qwen3ForCausalLMForiOS
     _test_kv_cache = False
+
+
+def test_rope_scaling_is_refused():
+    """The model only builds default RoPE, so a scaled config must not load."""
+    config = _make_ne_qwen3_config()
+    config.rope_scaling = {"rope_type": "yarn", "factor": 4.0}
+    with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+        Qwen3ForCausalLMForiOS(config, model_device="cpu")

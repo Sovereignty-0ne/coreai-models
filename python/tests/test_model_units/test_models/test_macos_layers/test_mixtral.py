@@ -196,6 +196,29 @@ class TestmacOSMixtralForCausalLM:
 
         assert out.shape == (batch, seq_len, vocab)
 
+    def test_sliding_window_matches_hf(self):
+        """A window narrower than the sequence masks the same keys as HF."""
+        torch.manual_seed(0)
+        seq_len = 16
+        config = _make_mixtral_config()
+        config.sliding_window = 4
+
+        hf_model = HFMixtralForCausalLM(config).to(torch.float32).eval()
+        our_model = MixtralForCausalLM(config, model_device="cpu").to(torch.float32).eval()
+        sd = dict(hf_model.state_dict())
+        our_model._mutate_state_dict(sd)
+        our_model.load_state_dict(sd, assign=True, strict=True)
+
+        input_ids = torch.randint(0, 100, (1, seq_len))
+        position_ids = torch.arange(seq_len, dtype=torch.int32).unsqueeze(0)
+        k_cache, v_cache = KVCache.create_cache_tensors(config, dtype=torch.float32)
+
+        with torch.no_grad():
+            our_out = our_model(input_ids, position_ids, k_cache, v_cache)
+            hf_out = hf_model(input_ids=input_ids, position_ids=position_ids.long())
+
+        torch.testing.assert_close(our_out, hf_out.logits, atol=1e-5, rtol=1e-5)
+
     def test_mutate_state_dict_stacks_moe_experts(self):
         config = _make_mixtral_config()
         our_model = MixtralForCausalLM(config, model_device="cpu")
@@ -1191,3 +1214,11 @@ class TestMixtralForCausalLM(ForCausalLMTestBase):
     _model_class = CoreaiTorchMixtralForCausalLM
     _test_weight_activation_quantization = True
     _test_eager_activation_quantization = True
+
+
+def test_rope_scaling_is_refused():
+    """The model only builds default RoPE, so a scaled config must not load."""
+    config = _make_mixtral_config()
+    config.rope_scaling = {"rope_type": "yarn", "factor": 4.0}
+    with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+        MixtralForCausalLM(config, model_device="cpu")

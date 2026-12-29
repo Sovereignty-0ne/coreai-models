@@ -61,6 +61,17 @@ struct ToolCallDialectTests {
         #expect((out[0]["content"] as? String) == "hi")
     }
 
+    @Test("applyToolsToSystemMessage attaches to a developer message passed to the template as it is")
+    func toolsAttachToDeveloper() {
+        let messages: [[String: any Sendable]] = [
+            ["role": "developer", "content": "hi"],
+            ["role": "user", "content": "q"],
+        ]
+        let out = applyToolsToSystemMessage(messages, toolsJSON: "[TOOLS]")
+        #expect(out.count == 2)
+        #expect((out[0]["tools"] as? String) == "[TOOLS]")
+    }
+
     @Test("applyToolsToSystemMessage synthesizes a system message when none exists")
     func toolsSynthesizeSystem() {
         let messages: [[String: any Sendable]] = [["role": "user", "content": "q"]]
@@ -136,6 +147,36 @@ struct ToolCallDialectTests {
         #expect(call?.args == #"{"count":5,"enabled":true,"ratio":1.5,"tags":["a","b"]}"#)
     }
 
+    // A decimal too large for Double used to coerce to infinity, and serializing it raised an
+    // uncaught NSException that ended the process. It must stay a string instead.
+    @Test("XML function param out of Double range stays a string")
+    func xmlFunctionParamOutOfRangeStaysString() {
+        let input =
+            "<tool_call><function=configure>"
+            + "<parameter=big>1.5e400</parameter>"
+            + "<parameter=ratio>1.5</parameter>"
+            + "</function></tool_call>"
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
+        #expect(call?.name == "configure")
+        #expect(call?.args == #"{"big":"1.5e400","ratio":1.5}"#)
+    }
+
+    @Test("XML function params that are not JSON number literals stay strings")
+    func xmlFunctionParamNonJSONNumbersStayStrings() {
+        let input =
+            "<tool_call><function=lookup>"
+            + "<parameter=zip>02134</parameter>"
+            + "<parameter=offset>+5</parameter>"
+            + "<parameter=half>.5</parameter>"
+            + "<parameter=whole>5.</parameter>"
+            + "<parameter=count>-3</parameter>"
+            + "<parameter=ratio>0.25</parameter>"
+            + "</function></tool_call>"
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .xmlFunction))
+        #expect(
+            call?.args == #"{"count":-3,"half":".5","offset":"+5","ratio":0.25,"whole":"5.","zip":"02134"}"#)
+    }
+
     // JSON-first routing: a JSON call whose argument text contains `<function=` must parse as
     // JSON, not be misrouted to the XML fallback.
     @Test("JSON call with <function= in arg text parses as JSON (not misrouted)")
@@ -177,12 +218,12 @@ struct ToolCallDialectTests {
 
     // FM path: a Phi-style detection folds tools into a synthesized system message.
     @Test("FM makeTokens injects tools into the system message for Phi")
-    func fmInjectsToolsForPhi() {
+    func fmInjectsToolsForPhi() throws {
         let tok = CapturingTokenizer()
         let detection = ToolCallDetection(
             openMarker: "<|tool_call|>", closeMarker: "<|/tool_call|>", format: .json,
             toolsInSystemMessage: true)
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             tools: [makeToolDef()],
@@ -195,12 +236,12 @@ struct ToolCallDialectTests {
 
     // FM path: a Qwen3-style detection leaves tools at the top level only.
     @Test("FM makeTokens keeps tools top-level for Qwen3")
-    func fmTopLevelForQwen3() {
+    func fmTopLevelForQwen3() throws {
         let tok = CapturingTokenizer()
         let detection = ToolCallDetection(
             openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json,
             toolsInSystemMessage: false)
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             tools: [makeToolDef()],
@@ -212,9 +253,9 @@ struct ToolCallDialectTests {
 
     // FM path: a reasoning effort reaches the template as `additionalContext`.
     @Test("FM makeTokens threads a reasoning effort into additionalContext")
-    func fmThreadsReasoningEffort() {
+    func fmThreadsReasoningEffort() throws {
         let tok = CapturingTokenizer()
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             reasoningEffort: "high")
@@ -224,9 +265,9 @@ struct ToolCallDialectTests {
 
     // FM path: "none" disables thinking and omits reasoning_effort.
     @Test("FM makeTokens maps none to enable_thinking false")
-    func fmThreadsNoneReasoning() {
+    func fmThreadsNoneReasoning() throws {
         let tok = CapturingTokenizer()
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             reasoningEffort: "none")
@@ -236,9 +277,9 @@ struct ToolCallDialectTests {
 
     // FM path: no reasoning effort passes no additionalContext.
     @Test("FM makeTokens passes nil additionalContext without a reasoning effort")
-    func fmNoReasoningNoContext() {
+    func fmNoReasoningNoContext() throws {
         let tok = CapturingTokenizer()
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok)
         #expect(tok.capturedAdditionalContext == nil)
@@ -252,5 +293,37 @@ struct ToolCallDialectTests {
         let schema = try! GenerationSchema(
             root: DynamicGenerationSchema(name: "args", properties: []), dependencies: [])
         return Transcript.ToolDefinition(name: "lookup", description: "look things up", parameters: schema)
+    }
+
+    @Test("parseJSONToolCalls reads one call, an array of calls, and nothing from a truncated or non-call reply")
+    func jsonToolCallsReads() {
+        func calls(_ json: String) -> [(name: String, args: String)] {
+            ToolCallParser.parseJSONToolCalls(from: json).compactMap { event in
+                if case .toolCall(_, let name, let args) = event { return (name, args) }
+                return nil
+            }
+        }
+        let one = calls(#"{"name":"get_weather","arguments":{"city":"Paris"}}"#)
+        #expect(one.count == 1 && one[0].name == "get_weather" && one[0].args == #"{"city":"Paris"}"#)
+
+        let two = calls(#"[{"name":"a","arguments":{}},{"name":"b","arguments":{"x":1}}]"#)
+        #expect(two.map(\.name) == ["a", "b"])
+
+        let noArguments = calls(#"{"name":"f"}"#)
+        #expect(noArguments.count == 1 && noArguments[0].args == "{}")
+
+        #expect(calls(#"{"name":"f","argu"#).isEmpty)
+        #expect(calls(#""hello""#).isEmpty)
+    }
+
+    @Test("openMarkerTokenId is the marker's one vocabulary id, and nil for a marker written as several tokens")
+    func openMarkerTokenIdLookup() {
+        let qwen = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        let tokenizer = MockTokenizer(vocab: ["<tool_call>": 7, "</tool_call>": 8])
+        #expect(qwen.openMarkerTokenId(in: tokenizer) == 7)
+
+        // `<function=` is written as several tokens: no single id to ban.
+        let xml = ToolCallDetection(openMarker: "<function=", closeMarker: "</function>", format: .json)
+        #expect(xml.openMarkerTokenId(in: tokenizer) == nil)
     }
 }

@@ -14,7 +14,7 @@ CLI:
     uv run coreai.model.registry --model-info clip-vit-b32 --type utility --as-export-args
 
 `--type` selects the preset table (`llm`, `diffusion`, or `utility`).
-`--platform` (`macOS` / `iOS`) filters LLM variants and utility model platforms.
+`--platform` (`macOS` / `iOS`) filters LLM and diffusion variants and utility model platforms.
 """
 
 from __future__ import annotations
@@ -42,7 +42,8 @@ class ModelPreset:
     hf_id: str
     family: str
     type: str  # "llm" | "diffusion"
-    variant: str | None = None  # "macOS" | "iOS" for llm; None for diffusion
+    # "macOS" | "iOS" for llm and Sana Sprint; None for the other diffusion models
+    variant: str | None = None
     compression: str = "none"
     compute_precision: str | None = None  # None = use export tool default
     max_context_length: int | None = None  # llm-only; None for diffusion
@@ -60,6 +61,9 @@ class ModelPreset:
     # hubs leave this as None. Only namespace-differing models need an entry
     # (currently just gpt-oss-20b).
     modelscope_id: str | None = None
+    # The preset's own export script, as a path from the repo root, when it does not go
+    # through `coreai.llm.export`, which then skips the preset and names the script.
+    export_script: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +121,22 @@ LLM_PRESETS: list[ModelPreset] = [
         notes=("INT4 per-block weights and INT8 per-tensor KV cache."),
     ),
     ModelPreset("qwen3-8b", "Qwen/Qwen3-8B", "qwen3", "llm", "macOS", "4bit", "float16", 40960),
+    ModelPreset(
+        "hybridagent-8b-agentic",
+        "togethercomputer/HybridAgent-8B-Agentic",
+        "hybridagent",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        32768,  # the checkpoint's max_position_embeddings (config.json)
+        notes=(
+            "Qwen3-8B + HybridLink latent adapter (input_ids-or-latent decoder with a "
+            "latent_next output); the bundle declares language.latent_reasoning."
+        ),
+        compression_config="models/hybridagent/hybridagent_8b_4bit.yaml",
+        _model_type_override="hybridagent",
+    ),
     ModelPreset(
         "qwen3-coder-30b-a3b-instruct",
         "Qwen/Qwen3-Coder-30B-A3B-Instruct",
@@ -446,6 +466,20 @@ LLM_PRESETS: list[ModelPreset] = [
         262144,
         compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
     ),
+    # Qwen4-35B-A3B (post-trained), with dense attention: past 2,051 tokens it can differ from
+    # the reference's sparse attention. --max-context-length goes up to the checkpoint's 1M.
+    ModelPreset(
+        "qwen4-35b-a3b",
+        "Qwen/Qwen4-35B-A3B",
+        "qwen4",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        32768,
+        notes="Dense attention: past 2,051 tokens the outputs can differ from the reference.",
+        compression_config="models/qwen4/qwen4_cfg.yaml",
+    ),
     ModelPreset(
         "qwen3.5-122b-a10b",
         "Qwen/Qwen3.5-122B-A10B",
@@ -591,11 +625,29 @@ LLM_PRESETS: list[ModelPreset] = [
         "float16",
         131072,
         compression_config="models/gemma4/4bit_palettized.yaml",
+        export_script="models/gemma4/export.py",
         notes=(
             "Exported via models/gemma4/export.py (standalone recipe -- doesn't fit "
             "coreai.llm.export's single-graph pipeline: a per-context blocked ladder "
             "of statically-shaped programs, externalized Per-Layer Embeddings, and "
             "precomputed dual-RoPE rows). Pass --include-vision for image input."
+        ),
+    ),
+    ModelPreset(
+        "gemma4-e2b-it-qat",
+        "google/gemma-4-E2B-it-qat-mobile-transformers",
+        "gemma4",
+        "llm",
+        "iOS",
+        "native_quantized",
+        "float16",
+        131072,
+        export_script="models/gemma4/export.py",
+        notes=(
+            "Exported via models/gemma4/export.py (standalone recipe, as gemma4-e2b-it). "
+            "The quantization-aware-trained checkpoint keeps its own quantized weights, so it "
+            "is not palettized: the export refuses --compression, --compression-config and "
+            "--include-vision for it."
         ),
     ),
     ModelPreset(
@@ -608,11 +660,61 @@ LLM_PRESETS: list[ModelPreset] = [
         "float16",
         131072,
         compression_config="models/gemma4/4bit_palettized.yaml",
+        export_script="models/gemma4/export.py",
         notes=(
             "Exported via models/gemma4/export.py (standalone recipe -- doesn't fit "
             "coreai.llm.export's single-graph pipeline: a per-context blocked ladder "
             "of statically-shaped programs, externalized Per-Layer Embeddings, and "
             "precomputed dual-RoPE rows). Pass --include-vision for image input."
+        ),
+    ),
+    ModelPreset(
+        "gemma4-e4b-it-qat",
+        "google/gemma-4-E4B-it-qat-mobile-transformers",
+        "gemma4",
+        "llm",
+        "iOS",
+        "native_quantized",
+        "float16",
+        131072,
+        export_script="models/gemma4/export.py",
+        notes=(
+            "Exported via models/gemma4/export.py (standalone recipe, as gemma4-e4b-it). "
+            "The quantization-aware-trained checkpoint keeps its own quantized weights, so it "
+            "is not palettized: the export refuses --compression, --compression-config and "
+            "--include-vision for it."
+        ),
+    ),
+    ModelPreset(
+        "qwen3.5-2b",
+        "Qwen/Qwen3.5-2B",
+        "qwen3.5",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        32768,
+        compression_config="models/qwen3_5/qwen3_5_2b_4bit_palettized.yaml",
+        export_script="models/qwen3_5/export.py",
+        notes=(
+            "Exported via models/qwen3_5/export.py (standalone recipe -- a per-bucket static "
+            "ladder with DeltaNet state, not coreai.llm.export). This preset serves evaluation."
+        ),
+    ),
+    ModelPreset(
+        "qwen3.5-4b",
+        "Qwen/Qwen3.5-4B",
+        "qwen3.5",
+        "llm",
+        "iOS",
+        "none",
+        "float16",
+        32768,
+        compression_config="models/qwen3_5/qwen3_5_4b_4bit_palettized.yaml",
+        export_script="models/qwen3_5/export.py",
+        notes=(
+            "Exported via models/qwen3_5/export.py (standalone recipe -- a per-bucket static "
+            "ladder with DeltaNet state, not coreai.llm.export). This preset serves evaluation."
         ),
     ),
 ]
@@ -648,7 +750,28 @@ DIFFUSION_PRESETS: list[ModelPreset] = [
         "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers",
         "sana-sprint",
         "diffusion",
+        "macOS",
+        "t8bit-te4bit-asym",
+        "bfloat16",
         None,
+    ),
+    ModelPreset(
+        "sana-sprint-0.6b",
+        "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers",
+        "sana-sprint",
+        "diffusion",
+        "iOS",
+        "te6bit-tok8-tx8bit-pal",
+        "float16",
+        None,
+        notes="Neural Engine float16 build (--platform iOS)",
+    ),
+    ModelPreset(
+        "sana-sprint-1.6b",
+        "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers",
+        "sana-sprint",
+        "diffusion",
+        "macOS",
         "t8bit-te4bit-asym",
         "bfloat16",
         None,
@@ -658,10 +781,11 @@ DIFFUSION_PRESETS: list[ModelPreset] = [
         "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers",
         "sana-sprint",
         "diffusion",
+        "iOS",
+        "te6bit-tok8-tx8bit-pal",
+        "float16",
         None,
-        "t8bit-te4bit-asym",
-        "bfloat16",
-        None,
+        notes="Neural Engine float16 build (--platform iOS)",
     ),
 ]
 
@@ -737,6 +861,25 @@ UTILITY_PRESETS: list[UtilityModel] = [
         "detection",
         "models/yolo/export.py",
     ),
+    UtilityModel(
+        "pp-doclayout-v3",
+        "PaddlePaddle/PP-DocLayoutV3_safetensors",
+        "pp-doclayout",
+        "detection",
+        "models/pp_doclayout_v3/export.py",
+        notes="Document layout regions and reading order for PaddleOCR-VL 1.6.",
+    ),
+    UtilityModel(
+        "pp-doclayout-v4",
+        "PaddlePaddle/PP-DocLayoutV4_safetensors",
+        "pp-doclayout",
+        "detection",
+        "models/pp_doclayout_v4/export.py",
+        notes=(
+            "Quadrilateral layout regions and reading order for PaddleOCR-VL 1.8. "
+            "Pins transformers 5.27.0 in its script; pass --cpu-only for CPU inference."
+        ),
+    ),
     # --- Segmentation ---
     UtilityModel(
         "efficient-sam-vitt",
@@ -804,6 +947,16 @@ UTILITY_PRESETS: list[UtilityModel] = [
         "t5",
         "encoding",
         "models/t5/export.py",
+    ),
+    # --- Decision ---
+    UtilityModel(
+        "gliner2.5-decide",
+        "fastino/GLiNER2.5-Decide",
+        "gliner2",
+        "decision",
+        "coreai.decision.export",
+        notes="Caller-named tasks and labels; a probability per label in one forward pass. "
+        "iOS: float16 Neural Engine build (--platform iOS).",
     ),
     # --- Classification ---
     UtilityModel(
@@ -1025,6 +1178,8 @@ def _preset_to_export_args(preset: ModelPreset) -> list[str]:
     # Skip the flag for the macOS default to match the batch scripts.
     if preset.type == "llm" and preset.variant and preset.variant != "macOS":
         args += ["--platform", preset.variant]
+    if preset.type == "diffusion" and preset.variant == "iOS":
+        args += ["--platform", "iOS"]
     return args
 
 
@@ -1037,12 +1192,12 @@ def _preset_to_output_name(preset: ModelPreset) -> str:
     preset points at a YAML config, the YAML stem (which encodes model identity)
     replaces the `<hf_tail>_<compression>` segment to avoid duplication.
 
-    Diffusion: the HF id's tail (e.g. `FLUX.2-klein-4B`); the export
-    tool writes a directory of components there.
+    Diffusion: the HF id's tail (e.g. `FLUX.2-klein-4B`), plus `-ios` for an iOS preset; the
+    export tool writes a directory of components there.
     """
     tail = preset.hf_id.split("/")[-1]
     if preset.type == "diffusion":
-        return tail
+        return f"{tail}-ios" if preset.variant == "iOS" else tail
     if preset.variant == "macOS":
         variant_suffix = "_dynamic"
     elif preset.variant == "iOS":
@@ -1138,8 +1293,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--platform",
         choices=KNOWN_VARIANTS,
-        help="Platform filter (macOS / iOS). Filters LLM variants and utility model platforms; "
-        "diffusion entries are excluded when --platform is set.",
+        help="Platform filter (macOS / iOS). Filters LLM and Sana Sprint variants and utility "
+        "model platforms; diffusion entries without a platform (FLUX.2, Wan) are excluded "
+        "when --platform is set.",
     )
     parser.add_argument(
         "--family",
@@ -1205,7 +1361,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="format",
         const="export-args",
         help="Print the argv to forward to coreai.{type}.export. "
-        "Requires --model-info plus --platform for LLM.",
+        "Requires --model-info plus --platform for LLM and Sana Sprint.",
     )
     fmt.add_argument(
         "--as-output-name",
@@ -1215,7 +1371,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print the basename the export tool would write for "
         "this preset (LLM: bundle directory name; "
         "diffusion: model directory name). "
-        "Requires --model-info plus --platform for LLM.",
+        "Requires --model-info plus --platform for LLM and Sana Sprint.",
     )
     parser.set_defaults(format="text")
 

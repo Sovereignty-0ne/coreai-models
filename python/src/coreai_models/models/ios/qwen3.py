@@ -12,7 +12,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3ForCausalLM as HFQwen3ForCausalLM,
 )
 
-from coreai_models._hf import resolve_rope_theta
+from coreai_models._hf import is_default_rope_scaling, resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLMForiOS
 from coreai_models.primitives.ios.cache import KVCacheHandler
 from coreai_models.primitives.ios.mlp import MLP
@@ -34,12 +34,15 @@ class Attention(nn.Module):
         self.n_heads = n_heads = config.num_attention_heads
         self.n_kv_heads = n_kv_heads = config.num_key_value_heads
         self.head_dim = head_dim = getattr(config, "head_dim", dim // n_heads)
+        # HF Qwen3Attention uses bias=config.attention_bias on q, k, v, and o.
+        # The default is False, which is every registry checkpoint.
+        attention_bias = getattr(config, "attention_bias", False)
 
-        self.q_proj = nn.Conv2d(dim, n_heads * head_dim, kernel_size=1, bias=False)
-        self.k_proj = nn.Conv2d(dim, n_kv_heads * head_dim, kernel_size=1, bias=False)
-        self.v_proj = nn.Conv2d(dim, n_kv_heads * head_dim, kernel_size=1, bias=False)
+        self.q_proj = nn.Conv2d(dim, n_heads * head_dim, kernel_size=1, bias=attention_bias)
+        self.k_proj = nn.Conv2d(dim, n_kv_heads * head_dim, kernel_size=1, bias=attention_bias)
+        self.v_proj = nn.Conv2d(dim, n_kv_heads * head_dim, kernel_size=1, bias=attention_bias)
 
-        self.o_proj = nn.Conv2d(n_heads * head_dim, dim, kernel_size=1, bias=False)
+        self.o_proj = nn.Conv2d(n_heads * head_dim, dim, kernel_size=1, bias=attention_bias)
 
         self.q_norm = RMSNorm(head_dim, eps=config.rms_norm_eps)
         self.k_norm = RMSNorm(head_dim, eps=config.rms_norm_eps)
@@ -189,6 +192,7 @@ class Qwen3Extend(nn.Module):
         self.kv_cache = KVCacheHandler(config.num_hidden_layers, config.hidden_size)
 
         head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        assert is_default_rope_scaling(config), f"unsupported rope_scaling: {config.rope_scaling}"
         rope_theta = resolve_rope_theta(config)
         self.rope = RoPECache(head_dim, config.max_position_embeddings, rope_theta)
 
@@ -277,6 +281,12 @@ class Qwen3ForCausalLMForiOS(BaseForCausalLMForiOS):
             raise ValueError(err)
 
         for i in range(max_layer + 1):
+            # Drop attention biases the checkpoint should not have. Conv2d bias
+            # is already (out_channels,), so a real bias needs no reshape.
+            if not getattr(self.config, "attention_bias", False):
+                for proj in ["q_proj", "k_proj", "v_proj", "o_proj"]:
+                    state_dict.pop(f"model.layers.{i}.self_attn.{proj}.bias", None)
+
             # Reshape attention weights for Conv2d
             for proj in ["q_proj", "k_proj", "v_proj", "o_proj"]:
                 weight_key = f"model.layers.{i}.self_attn.{proj}.weight"

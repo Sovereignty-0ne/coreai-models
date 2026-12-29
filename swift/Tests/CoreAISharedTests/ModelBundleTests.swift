@@ -93,12 +93,12 @@ struct ModelBundleTests {
         let url = try Self.tempBundle(
             """
             {
-              "metadata_version": "0.4",
+              "metadata_version": "0.5",
               "kind": "llm",
               "name": "from-the-future",
               "assets": { "main": "model.aimodel" }
             }
-            """, named: "v04")
+            """, named: "v05")
         let error = #expect(throws: ModelBundle.BundleError.self) {
             _ = try ModelBundle(at: url)
         }
@@ -106,7 +106,51 @@ struct ModelBundleTests {
             Issue.record("expected unsupportedVersion, got \(String(describing: error))")
             return
         }
-        #expect(v == "0.4")
+        #expect(v == "0.5")
+    }
+
+    @Test("Unknown kind throws unknownKind, which names it")
+    func unknownKindThrows() throws {
+        let url = try Self.tempBundle(
+            """
+            {
+              "metadata_version": "0.2",
+              "kind": "hologram",
+              "name": "from-the-future",
+              "assets": { "main": "model.aimodel" }
+            }
+            """, named: "unknown-kind")
+        let error = #expect(throws: ModelBundle.BundleError.self) {
+            _ = try ModelBundle(at: url)
+        }
+        guard case .unknownKind(let kind) = error else {
+            Issue.record("expected unknownKind, got \(String(describing: error))")
+            return
+        }
+        #expect(kind == "hologram")
+        #expect(String(describing: error).contains("unknown bundle kind 'hologram'"))
+    }
+
+    @Test("A diffusion LLM bundle decodes under both names of its kind", arguments: ["diffusion_llm", "dllm"])
+    func decodesDiffusionLLM(kind: String) throws {
+        let url = try Self.tempBundle(
+            """
+            {
+              "metadata_version": "0.2",
+              "kind": "\(kind)",
+              "name": "diffusiongemma-26b-a4b-it",
+              "assets": { "encoder": "encoder.aimodel", "decoder": "decoder.aimodel" }
+            }
+            """)
+        let bundle = try ModelBundle(at: url)
+        #expect(bundle.kind == .diffusionLLM)
+        #expect(bundle.componentKeys == ["decoder", "encoder"])
+    }
+
+    @Test("kindMismatch names the kinds as metadata.json does")
+    func kindMismatchUsesMetadataNames() {
+        let error = ModelBundle.BundleError.kindMismatch(expected: .llm, got: .diffusionLLM)
+        #expect(error.description == "expected bundle kind llm, got diffusion_llm")
     }
 
     @Test("Missing metadata.json throws")

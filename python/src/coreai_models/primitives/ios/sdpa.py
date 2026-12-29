@@ -219,9 +219,11 @@ class BlockedSDPA(nn.Module):
             # through the matmul unit once for all of them.
             q_stack = torch.cat([qp[h] for h in group], dim=2)  # (1, 1, G·q_len, head_dim)
             rows = q_stack.shape[2]
-            # den is the block-scaled denominator, o the output.
+            # den is the block-scaled denominator, o the output. den starts at 1 because a fully
+            # masked first block adds nothing to it, and 0 / 0 is NaN. The first live block scales
+            # that 1 to 0, so it does not count towards the output.
             m = torch.full((1, 1, rows, 1), _FP16_NEG_INF, dtype=query.dtype, device=query.device)
-            den = torch.zeros((1, 1, rows, 1), dtype=query.dtype, device=query.device)
+            den = torch.ones((1, 1, rows, 1), dtype=query.dtype, device=query.device)
             o = torch.zeros((1, rows, head_dim), dtype=query.dtype, device=query.device)
             for c_lo in range(0, ctx, xpose_span):
                 c_hi = min(c_lo + xpose_span, ctx)
@@ -246,7 +248,9 @@ class BlockedSDPA(nn.Module):
                         pv = (vraw @ p.squeeze(1).transpose(1, 2)).transpose(1, 2)
                     else:
                         pv = p.squeeze(1) @ vraw.transpose(1, 2)
-                    o = (o * prev.squeeze(1) + pv) / den.squeeze(1)
+                    # Scale by prev/den (<= 1) before adding: (o * prev + pv) / den overflows
+                    # fp16 once den grows across many blocks.
+                    o = o * (prev / den).squeeze(1) + pv / den.squeeze(1)
                     m = m_new
             # Un-fold the G·q_len rows to per-head channels with tensor_split (plain slices;
             # unflatten/reshape overflow the compiler's instruction-reorder window).

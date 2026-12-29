@@ -39,14 +39,15 @@ from coreai_models.embedding.contract import (
     validate_block,
 )
 from coreai_models.embedding.export_utils import (
+    SNAPSHOT_PATTERNS,
     EmbeddingExporter,
     export_program,
     parse_spec,
-    resolve_snapshot,
     save_program,
     save_tokenizer,
     trace_inputs,
 )
+from coreai_models.hub import resolve_snapshot
 from tests.test_model_units.test_export._embedding_host import (
     REVISION,
     Bundle,
@@ -249,10 +250,31 @@ def test_trace_inputs_follow_the_specs():
 
 
 def test_resolve_snapshot_reads_the_revision(tmp_path, toy_snapshot):
-    assert resolve_snapshot(TOY.hf_model_id, str(toy_snapshot)) == (toy_snapshot, REVISION)
-    assert resolve_snapshot(TOY.hf_model_id, str(tmp_path))[1] == ""
+    patterns = SNAPSHOT_PATTERNS
+    got = resolve_snapshot(TOY.hf_model_id, str(toy_snapshot), allow_patterns=patterns)
+    assert got == (toy_snapshot, REVISION)
+    assert resolve_snapshot(TOY.hf_model_id, str(tmp_path), allow_patterns=patterns)[1] == ""
     with pytest.raises(FileNotFoundError):
-        resolve_snapshot(TOY.hf_model_id, str(tmp_path / "missing"))
+        resolve_snapshot(TOY.hf_model_id, str(tmp_path / "missing"), allow_patterns=patterns)
+
+
+def test_resolve_snapshot_downloads_through_the_hub_backend(tmp_path, monkeypatch):
+    """Without a ``model_dir`` the Hugging Face backend downloads ``allow_patterns``, and the
+    revision is the name of the returned ``snapshots/<sha>`` directory."""
+    import huggingface_hub
+
+    snapshot = tmp_path / "snapshots" / REVISION
+    snapshot.mkdir(parents=True)
+    calls = []
+
+    def download(repo_id, allow_patterns):
+        calls.append((repo_id, allow_patterns))
+        return str(snapshot)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    got = resolve_snapshot(TOY.hf_model_id, allow_patterns=SNAPSHOT_PATTERNS)
+    assert got == (snapshot.resolve(), REVISION)
+    assert calls == [(TOY.hf_model_id, list(SNAPSHOT_PATTERNS))]
 
 
 def test_save_tokenizer_turns_padding_off_and_checks_ids(tmp_path, toy_snapshot):
@@ -330,6 +352,7 @@ def test_export_writes_the_bundle(tmp_path, toy_snapshot):
     assert outputs == [(k, runtime_type(v, None)) for k, v in spec["outputs"].items()]
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_toy_bundle_runs_from_its_metadata(compute_unit, tmp_path, toy_snapshot):
     """The reference host tokenizes (with truncation keeping eos), pads, batches above

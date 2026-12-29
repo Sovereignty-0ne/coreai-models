@@ -18,6 +18,7 @@ from transformers.models.mistral.modeling_mistral import (
 )
 
 from coreai_models._hf import resolve_rope_theta
+from coreai_models.models.base import TraceSpec
 from coreai_models.models.ios.mistral import (
     Attention,
     MistralForCausalLMForiOS,
@@ -250,6 +251,33 @@ class TestNEMistralForCausalLM:
 
         # lm_head should be prefixed with extend.
         assert "extend.lm_head.weight" in sd
+
+    def test_sliding_window_narrower_than_context_is_rejected(self):
+        """Export refuses a window the runtime's full causal mask cannot express."""
+        config = _make_ne_mistral_config(max_position_embeddings=32)
+        config.sliding_window = 4
+        model = MistralForCausalLMForiOS(
+            config, model_device="cpu", disable_embedding_quantization=True
+        )
+        with pytest.raises(ValueError, match="sliding_window=4"):
+            model.validate_export_contract({}, {})
+
+    @pytest.mark.parametrize("sliding_window", [None, 32, 64])
+    def test_sliding_window_covering_the_context_is_allowed(self, sliding_window):
+        """No window, or one at least as wide as the context, is full causal."""
+        config = _make_ne_mistral_config(max_position_embeddings=32)
+        config.sliding_window = sliding_window
+        model = MistralForCausalLMForiOS(
+            config, model_device="cpu", disable_embedding_quantization=True
+        )
+        assert model.config.sliding_window == sliding_window
+        max_ctx = config.max_position_embeddings
+        spec = TraceSpec(max_context_length=max_ctx, cache_seq_len=max_ctx)
+        # named_parameters() starts with the int8 embedding zero-point; use a compute weight.
+        target_dtype = next(model.extend.model.parameters()).dtype
+        refs = model.build_reference_inputs(config, target_dtype, spec)
+        shapes = model.build_dynamic_shapes(config, spec)
+        model.validate_export_contract(refs, shapes)
 
 
 @pytest.fixture
@@ -540,3 +568,11 @@ class TestMistraliOSForCausalLM(ForCausalLMTestBase):
     _toy_model_id = "yujiepan/mistral-tiny-random"
     _model_class = MistralForCausalLMForiOS
     _test_kv_cache = False
+
+
+def test_rope_scaling_is_refused():
+    """The model only builds default RoPE, so a scaled config must not load."""
+    config = _make_ne_mistral_config()
+    config.rope_scaling = {"rope_type": "yarn", "factor": 4.0}
+    with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+        MistralForCausalLMForiOS(config, model_device="cpu")

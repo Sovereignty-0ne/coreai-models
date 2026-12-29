@@ -16,6 +16,15 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     public let topP: Double?
     public let topK: Int?
     public let seed: UInt64?
+    /// Additive penalty scaled by how often a token has already appeared (range [-2, 2]).
+    /// Applied as `logit -= frequencyPenalty * count`.
+    public let frequencyPenalty: Double?
+    /// Additive penalty applied once if a token has appeared at all (range [-2, 2]).
+    /// Applied as `logit -= presencePenalty` for any seen token.
+    public let presencePenalty: Double?
+    /// Per-token logit bias keyed by token-ID string → bias value (range [-100, 100]).
+    /// Applied as `logit += bias` before sampling.
+    public let logitBias: [String: Double]?
     public let stream: Bool?
     public let stop: [String]?
     public let responseFormat: ResponseFormat?
@@ -26,17 +35,32 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// Reasoning-effort control, OpenAI-compatible. Canonical values are none, low, medium, high;
     /// other values pass through to the model's chat template.
     public let reasoningEffort: String?
+    /// Return the prompt's token IDs and each choice's generated token IDs (vLLM's field). Off by
+    /// default, and then the response has neither and generation records nothing.
+    public let returnTokenIds: Bool?
+    /// `stream_options.include_usage`: end the stream with a chunk that has no choices and the request's
+    /// usage. Nil when the request has no `stream_options`, which is only allowed with `stream: true`.
+    public let includeUsage: Bool?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, temperature, stream, stop, tools, raw, seed
+        case streamOptions = "stream_options"
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
         case topP = "top_p"
         case topK = "top_k"
+        case frequencyPenalty = "frequency_penalty"
+        case presencePenalty = "presence_penalty"
+        case logitBias = "logit_bias"
         case responseFormat = "response_format"
         case toolChoice = "tool_choice"
         case parallelToolCalls = "parallel_tool_calls"
         case reasoningEffort = "reasoning_effort"
+        case returnTokenIds = "return_token_ids"
+    }
+
+    enum StreamOptionsKeys: String, CodingKey {
+        case includeUsage = "include_usage"
     }
 
     public init(from decoder: Decoder) throws {
@@ -49,6 +73,9 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         topP = try container.decodeIfPresent(Double.self, forKey: .topP)
         topK = try container.decodeIfPresent(Int.self, forKey: .topK)
         seed = try container.decodeIfPresent(UInt64.self, forKey: .seed)
+        frequencyPenalty = try container.decodeIfPresent(Double.self, forKey: .frequencyPenalty)
+        presencePenalty = try container.decodeIfPresent(Double.self, forKey: .presencePenalty)
+        logitBias = try container.decodeIfPresent([String: Double].self, forKey: .logitBias)
         stream = try container.decodeIfPresent(Bool.self, forKey: .stream)
         responseFormat = try container.decodeIfPresent(ResponseFormat.self, forKey: .responseFormat)
         tools = try container.decodeIfPresent([ToolDefinition].self, forKey: .tools)
@@ -56,6 +83,13 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         parallelToolCalls = try container.decodeIfPresent(Bool.self, forKey: .parallelToolCalls)
         raw = try container.decodeIfPresent(Bool.self, forKey: .raw)
         reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        returnTokenIds = try container.decodeIfPresent(Bool.self, forKey: .returnTokenIds)
+        if container.contains(.streamOptions) {
+            let options = try container.nestedContainer(keyedBy: StreamOptionsKeys.self, forKey: .streamOptions)
+            includeUsage = try options.decodeIfPresent(Bool.self, forKey: .includeUsage) ?? false
+        } else {
+            includeUsage = nil
+        }
 
         if let arr = try? container.decode([String].self, forKey: .stop) {
             stop = arr
@@ -86,13 +120,37 @@ public struct ResponseFormat: Decodable, Sendable {
     public struct JSONSchemaSpec: Decodable, Sendable {
         public let name: String?
         public let schema: JSONValue
+        /// The schema as the request wrote it, when the decoder had the request's text
+        /// (``JSONSourceText``). It keeps the order of `properties`, which `schema` can't. The
+        /// grammar session makes it strict JSON, whatever leniency `JSONDecoder` allowed. A key
+        /// repeated inside the schema stays as written, and the grammar compiler keeps its last
+        /// value where `schema` keeps the first.
+        let schemaText: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name, schema
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            name = try container.decodeIfPresent(String.self, forKey: .name)
+            schema = try container.decode(JSONValue.self, forKey: .schema)
+            schemaText = (decoder.userInfo[JSONSourceText.userInfoKey] as? Data)
+                .flatMap { JSONSourceText.text(at: decoder.codingPath + [CodingKeys.schema], in: $0) }
+        }
     }
 
+    /// The schema to constrain generation with. A grammar generates an object's properties in the
+    /// order its schema lists them, so this is the request's own text where the decoder had it.
+    /// Otherwise it is `schema` re-encoded with sorted keys: a fixed order, though not the client's.
     public var extractedSchema: String? {
         switch type {
         case "json_schema":
             guard let spec = jsonSchema else { return nil }
-            if let data = try? JSONEncoder().encode(spec.schema),
+            if let text = spec.schemaText { return text }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(spec.schema),
                 let str = String(data: data, encoding: .utf8)
             {
                 return str
@@ -177,6 +235,9 @@ public enum JSONValue: Codable, Sendable {
 // MARK: - Chat Message
 
 public struct ChatMessage: Decodable, Sendable {
+    /// The roles a chat request may use; the server refuses any other.
+    public static let roles: Set<String> = ["system", "developer", "user", "assistant", "tool"]
+
     public let role: String
     public let content: MessageContent
     public let toolCalls: [ToolCall]?
@@ -187,6 +248,13 @@ public struct ChatMessage: Decodable, Sendable {
         case role, content, name
         case toolCalls = "tool_calls"
         case toolCallId = "tool_call_id"
+    }
+
+    /// The role a chat template sees, in lower case. `developer` renders as `system` unless
+    /// `templateKnowsDeveloper`, for a template that handles `developer` itself.
+    public func templateRole(templateKnowsDeveloper: Bool = false) -> String {
+        let role = role.lowercased()
+        return role == "developer" && !templateKnowsDeveloper ? "system" : role
     }
 
     public init(from decoder: Decoder) throws {
@@ -206,7 +274,7 @@ public struct ChatMessage: Decodable, Sendable {
     }
 }
 
-public enum MessageContent: Sendable {
+public enum MessageContent: Sendable, Equatable {
     case text(String)
     case parts([ContentPart])
 
@@ -214,9 +282,11 @@ public enum MessageContent: Sendable {
         switch self {
         case .text(let s): return s
         case .parts(let parts):
-            return parts.compactMap {
-                if case .text(let t) = $0 { return t }
-                return nil
+            return parts.compactMap { part -> String? in
+                switch part {
+                case .text(let t): return t
+                case .imageURL, .unsupported: return nil
+                }
             }.joined(separator: " ")
         }
     }
@@ -225,17 +295,20 @@ public enum MessageContent: Sendable {
         switch self {
         case .text: return []
         case .parts(let parts):
-            return parts.compactMap {
-                if case .imageURL(let url) = $0 { return url }
-                return nil
+            return parts.compactMap { part -> String? in
+                switch part {
+                case .imageURL(let url): return url
+                case .text, .unsupported: return nil
+                }
             }
         }
     }
 }
 
-public enum ContentPart: Decodable, Sendable {
+public enum ContentPart: Decodable, Sendable, Equatable {
     case text(String)
     case imageURL(String)
+    case unsupported(type: String)
 
     enum CodingKeys: String, CodingKey {
         case type, text
@@ -262,7 +335,7 @@ public enum ContentPart: Decodable, Sendable {
                 self = .imageURL(try imageContainer.decode(String.self, forKey: .url))
             }
         default:
-            self = .text("")
+            self = .unsupported(type: type)
         }
     }
 }
@@ -277,12 +350,14 @@ public struct ChatCompletionResponse: Encodable, Sendable {
     public let choices: [Choice]
     public let usage: Usage?
     public let systemFingerprint: String?
+    /// The prompt's token IDs, for a request with `return_token_ids`; left out otherwise.
+    public let promptTokenIds: [Int32]?
 
     public init(
         id: String, object: String = "chat.completion",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [Choice], usage: Usage? = nil,
-        systemFingerprint: String? = nil
+        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil
     ) {
         self.id = id
         self.object = object
@@ -291,25 +366,32 @@ public struct ChatCompletionResponse: Encodable, Sendable {
         self.choices = choices
         self.usage = usage
         self.systemFingerprint = systemFingerprint
+        self.promptTokenIds = promptTokenIds
     }
 
     enum CodingKeys: String, CodingKey {
         case id, object, created, model, choices, usage
         case systemFingerprint = "system_fingerprint"
+        case promptTokenIds = "prompt_token_ids"
     }
 
     public struct Choice: Encodable, Sendable {
         public let index: Int
         public let message: ResponseMessage
         public let finishReason: String?
-        public init(index: Int, message: ResponseMessage, finishReason: String?) {
+        /// Every token the model generated for this choice, the one that ended it included, so as
+        /// many as `usage.completion_tokens`. For a request with `return_token_ids`; left out otherwise.
+        public let tokenIds: [Int32]?
+        public init(index: Int, message: ResponseMessage, finishReason: String?, tokenIds: [Int32]? = nil) {
             self.index = index
             self.message = message
             self.finishReason = finishReason
+            self.tokenIds = tokenIds
         }
         enum CodingKeys: String, CodingKey {
             case index, message
             case finishReason = "finish_reason"
+            case tokenIds = "token_ids"
         }
     }
 
@@ -364,12 +446,18 @@ public struct ChatCompletionChunk: Encodable, Sendable {
     public let model: String
     public let choices: [ChunkChoice]
     public let systemFingerprint: String?
+    /// The prompt's token IDs, on the first chunk of a request with `return_token_ids`.
+    public let promptTokenIds: [Int32]?
+    /// The request's usage, on the last chunk of a stream with `stream_options.include_usage`; left out
+    /// otherwise.
+    public let usage: ChatCompletionResponse.Usage?
 
     public init(
         id: String, object: String = "chat.completion.chunk",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [ChunkChoice],
-        systemFingerprint: String? = nil
+        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil,
+        usage: ChatCompletionResponse.Usage? = nil
     ) {
         self.id = id
         self.object = object
@@ -377,25 +465,35 @@ public struct ChatCompletionChunk: Encodable, Sendable {
         self.model = model
         self.choices = choices
         self.systemFingerprint = systemFingerprint
+        self.promptTokenIds = promptTokenIds
+        self.usage = usage
     }
 
     enum CodingKeys: String, CodingKey {
         case id, object, created, model, choices
         case systemFingerprint = "system_fingerprint"
+        case promptTokenIds = "prompt_token_ids"
+        case usage
     }
 
     public struct ChunkChoice: Encodable, Sendable {
         public let index: Int
         public let delta: Delta
         public let finishReason: String?
-        public init(index: Int, delta: Delta, finishReason: String?) {
+        /// The tokens generated since the previous chunk, for a request with `return_token_ids`:
+        /// joined over the stream, every generated token, the one that ended it included (on the
+        /// finish chunk). Left out otherwise.
+        public let tokenIds: [Int32]?
+        public init(index: Int, delta: Delta, finishReason: String?, tokenIds: [Int32]? = nil) {
             self.index = index
             self.delta = delta
             self.finishReason = finishReason
+            self.tokenIds = tokenIds
         }
         enum CodingKeys: String, CodingKey {
             case index, delta
             case finishReason = "finish_reason"
+            case tokenIds = "token_ids"
         }
     }
 
@@ -552,12 +650,29 @@ extension ToolChoice: Codable {
             case "auto": self = .auto
             case "none": self = .none
             case "required": self = .required
-            default: self = .auto
+            default:
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription:
+                        #"tool_choice must be "none", "auto", "required" or {"type": "function", "function": {"name": ...}}, got ""#
+                        + str + #"""#)
             }
-        } else {
-            let obj = try container.decode(ToolChoiceObject.self)
-            self = .function(name: obj.function.name)
+            return
         }
+        let obj = try container.decode(ToolChoiceObjectInput.self)
+        // `type` defaults to "function": it is the only kind, and some clients omit it.
+        let type = obj.type ?? "function"
+        guard type == "function" else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: #"tool_choice type ""# + type
+                    + #"" is not supported; use {"type": "function", "function": {"name": ...}}"#)
+        }
+        guard let function = obj.function else {
+            throw DecodingError.dataCorruptedError(
+                in: container, debugDescription: #"tool_choice {"type": "function"} needs "function": {"name": ...}"#)
+        }
+        self = .function(name: function.name)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -582,6 +697,11 @@ extension ToolChoice: Codable {
 
     private struct ToolChoiceFunctionName: Codable {
         let name: String
+    }
+
+    private struct ToolChoiceObjectInput: Decodable {
+        let type: String?
+        let function: ToolChoiceFunctionName?
     }
 }
 

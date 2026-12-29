@@ -41,6 +41,7 @@ public struct EngineFactory: Sendable {
         CLILogger.log("EngineFactory: Creating engine for \(parsedConfig.name)")
         CLILogger.log("  - variant: \(options.variant ?? "auto")")
         CLILogger.log("  - kvCacheStrategy: \(options.kvCacheStrategy.rawValue)")
+        CLILogger.log("  - prefillGraphPolicy: \(options.prefillGraphPolicy.rawValue)")
         if let size = options.kvCacheSize {
             CLILogger.log("  - kvCacheSize: \(size) (override)")
         }
@@ -86,14 +87,15 @@ public struct EngineFactory: Sendable {
     ///
     /// - Parameters:
     ///   - bundle: The parsed language bundle (LLM or VLM).
-    ///   - options: Engine options; chunking overrides are applied here so the engine receives an
-    ///     already-resolved config.
+    ///   - options: Engine options. The bundle's prefill chunk size and threshold apply where
+    ///     `options` leaves them `nil`; values the caller set win.
     /// - Returns: A configured inference engine.
     public static func createEngine(
         bundle: LanguageModelBundle,
         options: EngineOptions = EngineOptions()
     ) async throws -> any InferenceEngine {
         try bundle.modelBundle.validateModelAssets()
+        let options = resolvingPrefillChunking(options, language: bundle.language)
 
         let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
 
@@ -114,15 +116,25 @@ public struct EngineFactory: Sendable {
         }
 
         // The bundle knows its own sidecars; assets passed explicitly still win.
-        let options = options.mergingTensorData(bundle.tensorData)
+        let engineOptions = options.mergingTensorData(bundle.tensorData)
 
         // Standard single-asset LLM: build the config and delegate to the asset/URL path.
         let engineConfig = ModelConfig(bundle: bundle)
         let configData = try JSONEncoder().encode(engineConfig)
-        return try await createEngine(config: configData, modelURL: languageModelURL, options: options)
+        return try await createEngine(config: configData, modelURL: languageModelURL, options: engineOptions)
     }
 
-    /// Assemble the VLM config from a bundle, applying chunking overrides to the base config.
+    /// `options` with the bundle's prefill chunk size and threshold (metadata `language.prefill_chunk_size` and
+    /// `prefill_chunk_threshold`) filled in where the caller left them `nil`; values the caller set win.
+    static func resolvingPrefillChunking(_ options: EngineOptions, language: LanguageConfig) -> EngineOptions {
+        var resolved = options
+        resolved.prefillChunkSize = options.prefillChunkSize ?? language.prefillChunkSize
+        resolved.prefillChunkThreshold = options.prefillChunkThreshold ?? language.prefillChunkThreshold
+        return resolved
+    }
+
+    /// Assemble the VLM config from a bundle, applying chunking overrides to the base config and the
+    /// image strategy override to the vision config.
     ///
     /// Applies chunking overrides for the VLM path the same way `selectEngine` does for the text
     /// path. Split out from `makeVLMEngine` so the config assembly can be unit-tested on its own.
@@ -131,9 +143,13 @@ public struct EngineFactory: Sendable {
         languageModelURL: URL,
         options: EngineOptions
     ) throws -> VLMModelConfig {
-        guard let visionConfig = bundle.visionConfig else {
+        guard var visionConfig = bundle.visionConfig else {
             throw InferenceRuntimeError.invalidArgument(
                 "VLM bundle missing 'vision' config in metadata.json")
+        }
+        guard bundle.language.ngramHash == nil else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.ngram_hash (an ngram_ids graph input) is not supported for vision-language bundles")
         }
         var baseConfig = ModelConfig(
             name: bundle.name,
@@ -148,6 +164,7 @@ public struct EngineFactory: Sendable {
             prefillChunkSize: options.prefillChunkSize,
             prefillChunkThreshold: options.prefillChunkThreshold
         )
+        visionConfig.imageStrategy = options.imageStrategy ?? visionConfig.imageStrategy
         return VLMModelConfig(base: baseConfig, visionConfig: visionConfig)
     }
 
@@ -189,6 +206,7 @@ public struct EngineFactory: Sendable {
         let embeddingModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.embedding)
 
         CLILogger.log("EngineFactory: Creating vision-language engine for \(bundle.name)")
+        CLILogger.log("  - Image strategy: \(vlmConfig.visionConfig.imageStrategy.rawValue)")
 
         // Prepare one at a time to keep Core AI specialization stable.
         let visionModel = try await PreparedModel.prepare(at: visionModelURL)
@@ -202,6 +220,67 @@ public struct EngineFactory: Sendable {
             vision: CoreAISequentialEngine.VisionComponents(
                 visionModel: visionModel, embedModel: embedModel, visionConfig: vlmConfig.visionConfig)
         )
+    }
+
+    /// Build the GPU-resident `LatentReasoningEngine` for a bundle that declares
+    /// `language.latent_reasoning` with `decoder_inputs: ids_or_latent`.
+    package static func makeLatentReasoningEngine(
+        bundle: LanguageModelBundle,
+        options: EngineOptions = EngineOptions()
+    ) async throws -> LatentReasoningEngine {
+        let (config, languageModelURL) = try latentReasoningModelConfig(bundle: bundle, options: options)
+        CLILogger.log("EngineFactory: Creating latent-reasoning engine for \(bundle.name)")
+        let llmModel = try await PreparedModel.prepare(at: languageModelURL)
+        return try LatentReasoningEngine(config: config, main: llmModel, options: options)
+    }
+
+    /// Build the `LatentReasoningPipelinedEngine` for a bundle that declares
+    /// `language.latent_reasoning` with `decoder_inputs: ids_or_latent`; its control graph decodes
+    /// with `reasoning` (the bundle's settings with any overrides).
+    package static func makeLatentReasoningPipelinedEngine(
+        bundle: LanguageModelBundle,
+        reasoning: LatentReasoningConfig,
+        options: EngineOptions = EngineOptions()
+    ) async throws -> LatentReasoningPipelinedEngine {
+        let (config, languageModelURL) = try latentReasoningModelConfig(bundle: bundle, options: options)
+        CLILogger.log("EngineFactory: Creating pipelined latent-reasoning engine for \(bundle.name)")
+        let llmModel = try await PreparedModel.prepare(at: languageModelURL)
+        return try LatentReasoningPipelinedEngine(
+            config: config, main: llmModel, options: options, reasoning: reasoning)
+    }
+
+    /// The engine config and `main` asset of a latent-reasoning bundle; throws unless the bundle
+    /// declares `language.latent_reasoning` with `ids_or_latent` decoder inputs. The latent engines
+    /// are not `Variant`s: an explicit variant other than auto/default throws
+    /// `unsupportedEngineVariant`.
+    static func latentReasoningModelConfig(
+        bundle: LanguageModelBundle,
+        options: EngineOptions
+    ) throws -> (ModelConfig, URL) {
+        guard let reasoning = bundle.language.latentReasoning else {
+            throw InferenceRuntimeError.invalidArgument("\(bundle.name) does not declare language.latent_reasoning")
+        }
+        try reasoning.requireSupportedDecoderInputs()
+        guard bundle.language.ngramHash == nil else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.ngram_hash (an ngram_ids graph input) is not supported by the latent-reasoning engines")
+        }
+        switch options.prefillGraphPolicy {
+        case .auto, .on: break
+        case .off: throw InferenceRuntimeError.invalidArgument("latent reasoning needs the prefill graph")
+        }
+        if let variant = options.variant, variant != "auto", variant != "default" {
+            throw InferenceRuntimeError.unsupportedEngineVariant(
+                "Variant '\(variant)' does not run latent-reasoning bundles, which run on the latent-reasoning engines")
+        }
+        try bundle.modelBundle.validateModelAssets()
+        let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
+        let chunking = resolvingPrefillChunking(options, language: bundle.language)
+        var config = ModelConfig(bundle: bundle)
+        config.applyChunkingOverrides(
+            prefillChunkSize: chunking.prefillChunkSize,
+            prefillChunkThreshold: chunking.prefillChunkThreshold)
+        return (config, languageModelURL)
     }
 
     /// Checks the variant override for a VLM. Each token-merge mode runs on one engine: a
@@ -236,6 +315,7 @@ public struct EngineFactory: Sendable {
         let modelDefinition: ModelSource.ModelDefinition
         let overrides: LanguageOverrides?
         let states: [String: StateKind]?
+        let ngramHash: NgramHashConfig?
     }
 
     /// Parses config data using the unified config handler.
@@ -249,7 +329,8 @@ public struct EngineFactory: Sendable {
             function: config.function,
             modelDefinition: config.resolvedModelDefinition,
             overrides: config.overrides,
-            states: config.states
+            states: config.states,
+            ngramHash: config.ngramHash
         )
     }
 
@@ -369,9 +450,10 @@ public struct EngineFactory: Sendable {
             ),
             serializedModel: [modelURL.lastPathComponent],
             function: config.function,
-            overrides: config.overrides
+            overrides: config.overrides,
+            states: config.states,
+            ngramHash: config.ngramHash
         )
-        modelConfig.states = config.states
 
         modelConfig.applyChunkingOverrides(
             prefillChunkSize: options.prefillChunkSize,
@@ -444,10 +526,64 @@ public struct EngineOptions: Sendable {
     /// When set, takes precedence over model metadata and engine defaults.
     public var prefillChunkThreshold: Int?
 
+    /// Whether to load the asset's `prefill` function (see `PrefillGraphPolicy`).
+    public var prefillGraphPolicy: PrefillGraphPolicy
+
     /// Tensor data the bundle ships alongside the model, for weights too large to bake
     /// into the graph, keyed by the role name under `auxiliary_assets` in `metadata.json` (see
     /// ``TensorDataKey``). A role absent here is data the bundle does not ship.
     public var tensorData: [String: URL]
+
+    /// Bytes the engine may keep of earlier prompts' state, so a later prompt that starts the same way
+    /// restores that prefix rather than computing it again; zero turns this off.
+    ///
+    /// The engine keeps the KV of every full chunk of tokens it has processed, keyed by the exact
+    /// tokens before it, and on a model with recurrent state a snapshot of that state at chunk
+    /// boundaries, dropping the least recently used when the budget is spent. A second conversation
+    /// sharing a system prompt, or a turn that edits an earlier one, then starts from the deepest chunk
+    /// it shares. Off by default; ``suggestedPrefixCacheBytes`` suits a server.
+    ///
+    /// Only the pipelined engine keeps one, and only for a model whose state it can copy (not one with
+    /// a sliding-window ring); every other engine ignores this. ``InferenceEngine/prefixCacheEnabled``
+    /// says whether an engine took it. On a model with recurrent state, prefill also holds the snapshots
+    /// it has taken until the reply is out, up to half this again.
+    public var prefixCacheBytes: Int
+
+    /// 1 GiB, what llm-server keeps unless told otherwise.
+    public static let suggestedPrefixCacheBytes = 1 << 30
+
+    /// Bytes of disk the prefix cache may also use, in ``prefixCacheDirectory``; zero, the default,
+    /// keeps it in memory only.
+    ///
+    /// Chunks the cache takes in memory are also written to disk, in the background, as far as this
+    /// budget allows, and a prompt that runs past what memory holds reads the next chunks back from there. So this may be larger
+    /// than ``prefixCacheBytes``, and a restarted engine reuses what an earlier one computed. Needs
+    /// ``prefixCacheBytes`` and ``prefixCacheDirectory`` too: chunks reach the KV cache through memory.
+    /// Without either, creating the engine throws. Setting this back to zero leaves the files in
+    /// ``prefixCacheDirectory`` where they are, for a later engine with a disk budget to use; nothing
+    /// deletes them but that engine's own eviction and the system's clearing of its caches directory.
+    public var prefixCacheDiskBytes: Int
+
+    /// Where the prefix cache keeps its files: a directory for this model alone, such as
+    /// ``defaultPrefixCacheDirectory(forModelAt:)``. Nil keeps the cache in memory only.
+    ///
+    /// One process at a time: an engine that finds the directory in use by another runs without a disk
+    /// tier, and logs it.
+    public var prefixCacheDirectory: URL?
+
+    /// Override for how images and video frames are fitted to a vision-language model's input size.
+    /// When set, takes precedence over `vision.image_strategy` in the bundle's metadata.
+    ///
+    /// Only `CoreAISequentialEngine` applies it; the static-shape engine always letterboxes.
+    public var imageStrategy: ImageStrategy?
+
+    /// A directory for the prefix cache of the model at `modelURL`, under the user's caches directory.
+    ///
+    /// Named by the model's folder and a digest of its path and its files' sizes and modification
+    /// dates, so a model exported again starts afresh rather than reuse another's state.
+    public static func defaultPrefixCacheDirectory(forModelAt modelURL: URL) -> URL? {
+        PrefixCacheStore.defaultDirectory(forModelAt: modelURL)
+    }
 
     /// Well-known `assets` roles for tensor data.
     public enum TensorDataKey {
@@ -465,21 +601,36 @@ public struct EngineOptions: Sendable {
     ///     Defaults to `nil`.
     ///   - prefillChunkSize: Tokens per prefill chunk, or `nil` to use model/engine default.
     ///   - prefillChunkThreshold: Minimum prompt tokens to trigger chunking, or `nil` for default.
+    ///   - prefillGraphPolicy: Whether to load the asset's `prefill` function. Defaults to `.auto`.
     ///   - tensorData: Tensor data URLs keyed by `auxiliary_assets` role. Defaults to empty.
+    ///   - prefixCacheBytes: Bytes of earlier prompts' state to keep. Defaults to zero, off.
+    ///   - prefixCacheDiskBytes: Bytes of disk the prefix cache may also use. Defaults to zero, off.
+    ///   - prefixCacheDirectory: Where the prefix cache keeps its files. Defaults to nil, none.
+    ///   - imageStrategy: Image preprocessing strategy, or `nil` to use the bundle's. Defaults to `nil`.
     public init(
         variant: String? = nil,
         kvCacheStrategy: KVCacheStrategy = .auto,
         kvCacheSize: Int? = nil,
         prefillChunkSize: Int? = nil,
         prefillChunkThreshold: Int? = nil,
-        tensorData: [String: URL] = [:]
+        prefillGraphPolicy: PrefillGraphPolicy = .auto,
+        tensorData: [String: URL] = [:],
+        prefixCacheBytes: Int = 0,
+        prefixCacheDiskBytes: Int = 0,
+        prefixCacheDirectory: URL? = nil,
+        imageStrategy: ImageStrategy? = nil
     ) {
         self.variant = variant
         self.kvCacheStrategy = kvCacheStrategy
         self.kvCacheSize = kvCacheSize
         self.prefillChunkSize = prefillChunkSize
         self.prefillChunkThreshold = prefillChunkThreshold
+        self.prefillGraphPolicy = prefillGraphPolicy
         self.tensorData = tensorData
+        self.prefixCacheBytes = prefixCacheBytes
+        self.prefixCacheDiskBytes = prefixCacheDiskBytes
+        self.prefixCacheDirectory = prefixCacheDirectory
+        self.imageStrategy = imageStrategy
     }
 
     /// Returns the KV cache size in tokens that the engine uses for a given context length.

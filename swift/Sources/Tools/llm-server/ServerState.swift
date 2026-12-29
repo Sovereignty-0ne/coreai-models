@@ -20,14 +20,18 @@ struct ServerConfig: Sendable {
     let defaultTopK: Int?
     let defaultMinP: Double?
     /// Default `reasoning_effort` applied when a request omits it. `nil` leaves the template default.
-    /// `--no-thinking` folds into this as `none`, which drives both `enable_thinking:false` and the
-    /// legacy `/no_think` literal injection.
+    /// `--no-thinking` folds into this as `none`, which sets `enable_thinking:false` in the template.
     let defaultReasoningEffort: String?
     let supportsLogprobs: Bool
     let maxContextLength: Int
     let vocabSize: Int?
     let additionalEosTokenIds: Set<Int32>
     let maxQueueDepth: Int
+    /// The longest a chat request may hold its slot, from acquiring it; nil for no limit
+    /// (`--request-timeout`).
+    var requestTimeout: Duration? = nil
+    /// Whether a slow non-streamed reply pads with spaces so a hang-up cancels it (`--pad-slow-replies`).
+    var padsSlowReplies = false
 }
 
 // MARK: - Server Stats
@@ -123,7 +127,13 @@ final class ServerState: @unchecked Sendable {
     let stats = ServerStats()
     let queue: RequestQueue
     let toolCallDetection: ToolCallDetection?
+    /// The tool-call open marker's token ID, banned for `tool_choice` "none"; nil when the model has no
+    /// single-token marker.
+    let toolCallOpenMarkerTokenId: Int32?
     let thinkingFormat: ThinkTagParser.Format
+    /// Whether the chat template handles the `developer` role itself (its source mentions it), so a
+    /// `developer` message reaches it as `developer` instead of `system`.
+    let templateKnowsDeveloperRole: Bool
     /// Stable identifier for the backend configuration, echoed on responses as
     /// `system_fingerprint`. Reproducible outputs (same `seed` + prompt) are only
     /// guaranteed while this value is unchanged; it changes when output-affecting
@@ -163,7 +173,8 @@ final class ServerState: @unchecked Sendable {
         config: ServerConfig,
         visionConfig: VisionConfig? = nil,
         batchServing: (scheduler: BatchScheduler, modelConfig: ModelConfig)? = nil,
-        memoryGuard: DeviceMemoryGuard? = nil
+        memoryGuard: DeviceMemoryGuard? = nil,
+        templateKnowsDeveloperRole: Bool = false
     ) {
         self.memoryGuard = memoryGuard
         self.engine = engine
@@ -177,8 +188,11 @@ final class ServerState: @unchecked Sendable {
         self.tokenizer = tokenizer
         self.config = config
         self.queue = RequestQueue(maxDepth: config.maxQueueDepth)
-        self.toolCallDetection = detectToolCallFormat(using: tokenizer)
+        let toolCallDetection = detectToolCallFormat(using: tokenizer)
+        self.toolCallDetection = toolCallDetection
+        self.toolCallOpenMarkerTokenId = toolCallDetection?.openMarkerTokenId(in: tokenizer)
         self.thinkingFormat = detectThinkingFormat(using: tokenizer)
+        self.templateKnowsDeveloperRole = templateKnowsDeveloperRole
         self.systemFingerprint = Self.makeSystemFingerprint(
             config: config, engine: engine, batchSize: batchServing?.scheduler.maxConcurrent ?? 1)
         self.batchServing = batchServing
@@ -226,14 +240,14 @@ final class ServerState: @unchecked Sendable {
     /// request is done:
     ///
     /// ```swift
-    /// let lane = BatchServingRouter.lane(hasResponseSchema: schema != nil, hasImages: hasImages)
+    /// let lane = BatchServingRouter.lane(hasResponseSchema: outputSchema != nil, hasImages: hasImages)
     /// let access = try await state.acquireAccess(lane: lane)
     /// defer { access.release() }
     /// let engine = state.engineForRequest(lane: lane)
     /// ```
     func acquireAccess(lane: BatchServingLane) async throws -> RequestAccess {
         let permit = needsServerPermit(lane: lane) ? try await queue.acquire() : nil
-        let lease = lane == .fallbackBatchOne ? await batchScheduler?.acquireExclusiveAccess() : nil
+        let lease = lane == .fallbackBatchOne ? try await batchScheduler?.acquireExclusiveAccess() : nil
         return try admittedForMemory(RequestAccess(permit: permit, lease: lease))
     }
 
@@ -248,9 +262,15 @@ final class ServerState: @unchecked Sendable {
     }
 
     /// `access`, unless the process is past the device's memory recommendation: then releases it and
-    /// throws ``MemoryRefusal``.
+    /// throws ``MemoryRefusal``. The engine's prefix cache goes first, since it is only a cache.
     private func admittedForMemory(_ access: RequestAccess) throws -> RequestAccess {
-        guard let reason = memoryGuard?.refusalReason() else { return access }
+        guard var reason = memoryGuard?.refusalReason() else { return access }
+        // A second reading under the line, or a cache that gave memory back, earns a fresh check.
+        let excess = memoryGuard?.excess() ?? 0
+        if excess == 0 || engine.shedPrefixCache(atLeast: excess) > 0 {
+            guard let still = memoryGuard?.refusalReason() else { return access }
+            reason = still
+        }
         access.release()
         throw MemoryRefusal(reason: reason)
     }
@@ -295,6 +315,27 @@ final class ServerState: @unchecked Sendable {
     /// Input modalities the model accepts besides text.
     var modalities: Modalities { Modalities(vision: vision != nil) }
 
+    /// Whether a reply in `mode` is parsed for tool calls with the model's markers: `mode` is `auto` (at
+    /// least one tool, `tool_choice` "auto" or absent) and the model has a tool call format. A forced
+    /// `tool_choice` reply is constrained JSON and is read by `forcedToolCalls(in:)` instead. Streaming
+    /// or not, so the two return the same calls.
+    func parsesToolCalls(in mode: ToolCallMode) -> Bool {
+        toolCallDetection != nil && mode.parsesToolCalls
+    }
+
+    /// The tool call format that ends a reasoning block in `mode` as well as the close, whenever its
+    /// reply is parsed for calls. A reasoning model can write its call before it closes the block, and
+    /// only text outside reasoning reaches the tool call parser.
+    func reasoningExitMarker(in mode: ToolCallMode) -> ThinkTagParser.ExitMarker? {
+        ThinkTagParser.ExitMarker.forToolCalls(toolCallDetection, offered: parsesToolCalls(in: mode))
+    }
+
+    /// A tool call parser for a reply in `mode`, or nil when it is not parsed for tool calls.
+    func makeToolCallParser(in mode: ToolCallMode) -> ToolCallParser? {
+        parsesToolCalls(in: mode) ? makeToolCallParser() : nil
+    }
+
+    /// A tool call parser for the model's tool call format, or nil when it has none.
     func makeToolCallParser() -> ToolCallParser? {
         guard let detection = toolCallDetection else { return nil }
         return ToolCallParser(
@@ -461,16 +502,37 @@ final class ServerState: @unchecked Sendable {
         topP: Double?,
         topK: Int?,
         minP: Double?,
-        seed: UInt64? = nil
+        seed: UInt64? = nil,
+        frequencyPenalty: Double? = nil,
+        presencePenalty: Double? = nil,
+        logitBias: [Int32: Float]? = nil
     ) throws -> SamplingConfiguration {
         let temp = temperature ?? config.defaultTemperature
+        let hasAdditiveProcessing =
+            (frequencyPenalty ?? 0) != 0 || (presencePenalty ?? 0) != 0 || !(logitBias?.isEmpty ?? true)
         if temp == 0 {
-            return .greedy
+            // Greedy: additive penalties and the logit bias still shift the argmax, so build a
+            // full temperature-0 config carrying them rather than dropping to bare `.greedy`.
+            guard hasAdditiveProcessing else { return .greedy }
+            if let error = SamplingConfiguration.parameterError(
+                0, frequencyPenalty: frequencyPenalty, presencePenalty: presencePenalty)
+            {
+                throw ServerError.badRequest(error.message(naming: error.parameter.requestField))
+            }
+            return SamplingConfiguration(
+                temperature: 0,
+                seed: seed,
+                frequencyPenalty: frequencyPenalty,
+                presencePenalty: presencePenalty,
+                logitBias: logitBias
+            )
         }
         let topK = topK ?? config.defaultTopK
         let topP = topP ?? config.defaultTopP
         let minP = minP ?? config.defaultMinP
-        if let error = SamplingConfiguration.parameterError(temp, topK, topP, minP) {
+        if let error = SamplingConfiguration.parameterError(
+            temp, topK, topP, minP, frequencyPenalty: frequencyPenalty, presencePenalty: presencePenalty)
+        {
             throw ServerError.badRequest(error.message(naming: error.parameter.requestField))
         }
         return SamplingConfiguration(
@@ -478,7 +540,10 @@ final class ServerState: @unchecked Sendable {
             topK: topK,
             topP: topP,
             minP: minP,
-            seed: seed
+            seed: seed,
+            frequencyPenalty: frequencyPenalty,
+            presencePenalty: presencePenalty,
+            logitBias: logitBias
         )
     }
 }
@@ -493,6 +558,9 @@ extension SamplingParameterError.Parameter {
         case .minP: "min_p"
         case .repetitionPenalty: "repetition_penalty"
         case .repetitionPenaltyWindow: "repetition_penalty_window"
+        case .frequencyPenalty: "frequency_penalty"
+        case .presencePenalty: "presence_penalty"
+        case .backend: "sampler"
         }
     }
 }

@@ -44,6 +44,9 @@ public struct BucketedInputDescriptors: Sendable {
     /// Every bucket's descriptor, in no particular order.
     var descriptors: Dictionary<StaticBucketKey, NDArrayDescriptor>.Values { byKey.values }
 
+    /// Every bucket's input shape.
+    var shapesByKey: [StaticBucketKey: [Int]] { byKey.mapValues(\.shape) }
+
     /// Look up the bucket's descriptor, or throw naming what was available.
     func require(_ key: StaticBucketKey, input name: String) throws -> NDArrayDescriptor {
         guard let descriptor = byKey[key] else {
@@ -117,7 +120,7 @@ enum StaticInputCoverage {
 /// Produces `position_ids` (UInt16), `causal_mask` (Float16), and a step scalar
 /// (Int32). Each is optional: a model that gathers RoPE in-graph takes
 /// `position_ids`, while one that takes precomputed `rope_cos`/`rope_sin` rows
-/// has no position input at all (see ``DualRoPEInputHandler``).
+/// has no position input at all (see ``DualRoPEInputHandler``, ``MRoPEInputHandler``).
 ///
 /// Inputs NOT managed here, because the engine supplies them directly:
 /// - `embedding_table` (constant pass-through)

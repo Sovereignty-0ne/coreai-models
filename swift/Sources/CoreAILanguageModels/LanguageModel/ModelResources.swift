@@ -145,19 +145,30 @@ final class ModelResources: ResourceManaging {
         }
     }
 
+    /// Makes `resources` the shared resources for `configuration`, so an executor built from it uses
+    /// them; for tests that run on an injected engine. The registry holds it weakly, as it does the
+    /// rest.
+    static func register(
+        _ resources: ModelResources, for configuration: CoreAILanguageModel.CoreAIExecutor.Configuration
+    ) {
+        registry.withLock { $0[configuration] = WeakBox(resources) }
+    }
+
     private static func loadEngine(
         _ configuration: CoreAILanguageModel.CoreAIExecutor.Configuration
     ) async throws -> any InferenceEngine {
-        let modelLoadSpan = InstrumentsProfiler.beginModelLoad(name: configuration.modelIdentifier)
-        let runner = try CoreAIRunner(
-            contentsOf: configuration.url,
-            variant: configuration.variant,
-            kvCacheStrategy: configuration.kvCacheStrategy,
-            prefillChunkSize: configuration.prefillChunkSize,
-            prefillChunkThreshold: configuration.prefillChunkThreshold
-        )
-        let engine = try await runner.makeInferenceEngine()
-        modelLoadSpan.end()
+        let engine = try await InstrumentsProfiler.profile(
+            InstrumentsProfiler.beginModelLoad(name: configuration.modelIdentifier)
+        ) {
+            let runner = try CoreAIRunner(
+                contentsOf: configuration.url,
+                variant: configuration.variant,
+                kvCacheStrategy: configuration.kvCacheStrategy,
+                prefillChunkSize: configuration.prefillChunkSize,
+                prefillChunkThreshold: configuration.prefillChunkThreshold
+            )
+            return try await runner.makeInferenceEngine()
+        }
 
         try await engine.warmup(queryLength: 1, sampling: nil)
         return engine

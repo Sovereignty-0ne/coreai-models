@@ -6,6 +6,7 @@
 import ArgumentParser
 import CoreAILMCommon
 import CoreAILanguageModels
+import CoreAIMemoryMeasurement
 import CoreAIShared
 import Foundation
 import Hummingbird
@@ -37,7 +38,7 @@ struct LLMServer: AsyncParsableCommand {
             /health and /ready report modalities.vision when the model accepts images.
 
             Endpoints:
-              POST /v1/chat/completions  chat generation: streaming, tools, reasoning_effort, image input
+              POST /v1/chat/completions  chat generation: streaming (stream_options.include_usage), tools (tool_choice, parallel_tool_calls), reasoning_effort, image input, return_token_ids
               POST /v1/completions       prompt scoring: echo, logprobs
               GET  /v1/models            the served model and its capabilities (completion, vision)
               GET  /ready                readiness, modalities, KV-cache memory estimates and batch occupancy
@@ -95,8 +96,20 @@ struct LLMServer: AsyncParsableCommand {
     @Option(name: .customLong("kv-cache-strategy"), help: "KV cache strategy: auto, growing, fixed_size")
     var kvCacheStrategy: KVCacheStrategy = .auto
 
+    @Option(
+        name: .customLong("prefill-graph"),
+        help:
+            "Load the 'prefill' graph: 'auto' (default, only if it fits the GPU working set), 'on' or 'off'."
+    )
+    var prefillGraphPolicy: PrefillGraphPolicy = .auto
+
     @Option(name: .customLong("kv-cache-initial-capacity"), help: "Initial KV cache capacity in tokens")
     var kvCacheInitialCapacity: Int?
+
+    @OptionGroup var prefixCache: PrefixCacheOptions
+
+    /// Megabytes of prefix cache the server keeps when `--prefix-cache-mb` isn't given.
+    static let defaultPrefixCacheMB = EngineOptions.suggestedPrefixCacheBytes >> 20
 
     @Option(
         name: .customLong("chunk-size"),
@@ -116,6 +129,23 @@ struct LLMServer: AsyncParsableCommand {
         name: .customLong("max-queue-depth"),
         help: "Max requests queued beyond the concurrent ones before returning 429")
     var maxQueueDepth: Int = 16
+
+    @Option(
+        name: .customLong("request-timeout"),
+        help: ArgumentHelp(
+            "End a chat reply after this many seconds holding the engine (queue time not counted), with the text so far and finish_reason length. Default: no limit.",
+            valueName: "seconds"))
+    var requestTimeout: Double?
+
+    @Flag(
+        name: .customLong("pad-slow-replies"),
+        help: ArgumentHelp(
+            "Pad a non-streamed reply that is not ready within \(nonStreamedGracePeriod.components.seconds) s "
+                + "with spaces, so a client that hangs up "
+                + "cancels it. An error after that arrives as a 200 with an error body."
+        )
+    )
+    var padSlowReplies: Bool = false
 
     @Option(
         name: .customLong("batch-prefill-chunk"),
@@ -156,8 +186,13 @@ struct LLMServer: AsyncParsableCommand {
     var verbose: Bool = false
 
     func validate() throws {
+        try prefixCache.validate(defaultMB: Self.defaultPrefixCacheMB)
         guard maxQueueDepth >= 0 else {
             throw ValidationError("--max-queue-depth must be >= 0 (got \(maxQueueDepth))")
+        }
+        // The upper bound keeps the Duration conversion from overflowing.
+        if let requestTimeout, !(requestTimeout > 0 && requestTimeout <= 1_000_000) {
+            throw ValidationError("--request-timeout must be in (0, 1000000] seconds (got \(requestTimeout))")
         }
         guard batchPrefillChunk >= 1 else {
             throw ValidationError("--batch-prefill-chunk must be >= 1 (got \(batchPrefillChunk))")
@@ -201,7 +236,12 @@ struct LLMServer: AsyncParsableCommand {
             kvCacheSize: kvCacheInitialCapacity,
             prefillChunkSize: resolvedChunkSize,
             prefillChunkThreshold: resolvedChunkThreshold,
-            tensorData: bundle.tensorData
+            prefillGraphPolicy: prefillGraphPolicy,
+            tensorData: bundle.tensorData,
+            prefixCacheBytes: prefixCache.memoryBytes(defaultMB: Self.defaultPrefixCacheMB),
+            prefixCacheDiskBytes: prefixCache.diskBytes,
+            prefixCacheDirectory: prefixCache.diskBytes > 0
+                ? EngineOptions.defaultPrefixCacheDirectory(forModelAt: bundle.bundlePath) : nil
         )
 
         let modelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
@@ -218,25 +258,13 @@ struct LLMServer: AsyncParsableCommand {
         let engineConfig = ModelConfig(bundle: bundle)
         // A vision-language bundle builds an engine that also takes images.
         let engine = try await EngineFactory.createEngine(bundle: bundle, options: engineOptions)
+        if let warning = prefixCache.ignoredWarning(cacheEnabled: engine.prefixCacheEnabled) { print(warning) }
 
         let tokenizer = try await bundle.loadTokenizer()
 
-        var additionalEosTokenIds: Set<Int32>
-        if let tokenizerDir = bundle.tokenizerPath {
-            additionalEosTokenIds = LanguageConfig.additionalStopTokenIds(
-                from: tokenizerDir, tokenizer: tokenizer)
-        } else {
-            additionalEosTokenIds = []
-        }
-
-        // Agentic models use <|eot|> as a turn boundary. It may not appear in
-        // tokenizer_config.json, so add it explicitly (skipping the main EOS).
-        let thinkingFormat = detectThinkingFormat(using: tokenizer)
-        if let eotId = agenticEndOfTurnTokenId(thinkingFormat: thinkingFormat, tokenizer: tokenizer),
-            eotId != tokenizer.eosTokenId.map({ Int32($0) })
-        {
-            additionalEosTokenIds.insert(eotId)
-        }
+        // Additional stop token IDs: from the tokenizer files, the bundle's eos_token_ids, and, for
+        // agentic models, <|eot|>. Shared with llm-runner so both tools stop on the same tokens.
+        let additionalEosTokenIds = RunnerPrompting.additionalStopTokenIds(bundle: bundle, tokenizer: tokenizer)
 
         let samplingConfig = SamplingConfiguration(
             temperature: temperature,
@@ -273,7 +301,9 @@ struct LLMServer: AsyncParsableCommand {
             maxContextLength: bundle.maxContextLength,
             vocabSize: bundle.vocabSize,
             additionalEosTokenIds: additionalEosTokenIds,
-            maxQueueDepth: maxQueueDepth
+            maxQueueDepth: maxQueueDepth,
+            requestTimeout: requestTimeout.map { .seconds($0) },
+            padsSlowReplies: padSlowReplies
         )
 
         // The scheduler holds up to --concurrent-requests plus --max-queue-depth requests, then rejects.
@@ -305,9 +335,11 @@ struct LLMServer: AsyncParsableCommand {
                 print("Batched serving: \(rows) concurrent requests (asset max batch \(bundle.maxBatchSize))")
             }
         } else if requested != .count(1), !supportsBatching {
-            print(
-                "⚠️  --concurrent-requests \(concurrentRequests): serving one request at a time. Batched serving needs "
-                    + "the coreai-sequential engine and an asset exported with --attention-mask batched.")
+            let reason =
+                bundle.language.ngramHash != nil
+                ? "Batched serving does not support n-gram bundles (language.ngram_hash)."
+                : "Batched serving needs the coreai-sequential engine and an asset exported with --attention-mask batched."
+            print("⚠️  --concurrent-requests \(concurrentRequests): serving one request at a time. \(reason)")
         }
 
         let state = ServerState(
@@ -316,7 +348,10 @@ struct LLMServer: AsyncParsableCommand {
             config: config,
             visionConfig: bundle.visionConfig,
             batchServing: batchScheduler.map { (scheduler: $0, modelConfig: engineConfig) },
-            memoryGuard: memoryGuard
+            memoryGuard: memoryGuard,
+            // A tokenizer loaded from the Hub instead of the bundle keeps mapping `developer` to `system`.
+            templateKnowsDeveloperRole: bundle.tokenizerPath.flatMap(LanguageConfig.chatTemplateSource(in:))?
+                .contains("developer") ?? false
         )
         // Loaded and warmed, with the batch session allocated: where the process stands from here on.
         memoryGuard?.report(
@@ -339,6 +374,8 @@ struct LLMServer: AsyncParsableCommand {
             print("  Image input: \(state.vision != nil ? "supported" : "not supported")")
             print("  Default reasoning effort: \(config.defaultReasoningEffort ?? "template default")")
             print("  Max queue depth: \(maxQueueDepth)")
+            if let requestTimeout { print("  Request timeout: \(requestTimeout) s") }
+            if padSlowReplies { print("  Slow non-streamed replies: padded") }
             let topKStr = topK.map { "\($0)" } ?? "nil"
             let topPStr = topP.map { "\($0)" } ?? "nil"
             print("  Sampling: temperature=\(temperature), topK=\(topKStr), topP=\(topPStr)")

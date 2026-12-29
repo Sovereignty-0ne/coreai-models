@@ -75,9 +75,14 @@ public struct ModelConfig: InferenceConfiguration, Codable, Sendable {
     /// honored by the static-shape engine. nil for most models.
     public var overrides: LanguageOverrides?
 
-    /// Explicit state classification from the bundle's `language.states`, keyed by state
-    /// name. nil = classify by shape and name.
-    var states: [String: StateKind]?
+    /// Explicit state classification from the bundle's `language.states`. The static-shape
+    /// engine reads `fixed` states as ones it can't rewind (see ``RollbackCapability``).
+    /// nil = infer.
+    public var states: [String: StateKind]?
+
+    /// Constants for the graph's `ngram_ids` input, from the bundle's `language.ngram_hash`. The
+    /// sequential and pipelined engines compute the input from them; nil for every other model.
+    public var ngramHash: NgramHashConfig?
 
     public enum InputMode: String, Codable, Sendable {
         case random
@@ -95,7 +100,9 @@ public struct ModelConfig: InferenceConfiguration, Codable, Sendable {
         inputMode: InputMode? = nil,
         prefillChunkSize: Int? = nil,
         prefillChunkThreshold: Int? = nil,
-        overrides: LanguageOverrides? = nil
+        overrides: LanguageOverrides? = nil,
+        states: [String: StateKind]? = nil,
+        ngramHash: NgramHashConfig? = nil
     ) {
         self.name = name
         self.tokenizer = tokenizer
@@ -108,6 +115,8 @@ public struct ModelConfig: InferenceConfiguration, Codable, Sendable {
         self.prefillChunkSizeOverride = prefillChunkSize
         self.prefillChunkThresholdOverride = prefillChunkThreshold
         self.overrides = overrides
+        self.states = states
+        self.ngramHash = ngramHash
     }
 
     /// The engine config for a bundle's language model: identity and sizes from the
@@ -123,6 +132,7 @@ public struct ModelConfig: InferenceConfiguration, Codable, Sendable {
             function: bundle.language.functionMap?.name(for: "main") ?? "main",
             overrides: bundle.overrides)
         self.states = bundle.language.states
+        self.ngramHash = bundle.language.ngramHash
     }
 
     enum CodingKeys: String, CodingKey {
@@ -136,6 +146,7 @@ public struct ModelConfig: InferenceConfiguration, Codable, Sendable {
         case inputMode = "input_mode"
         case overrides
         case states
+        case ngramHash = "ngram_hash"
     }
 
     public init(from decoder: Decoder) throws {
@@ -152,6 +163,7 @@ public struct ModelConfig: InferenceConfiguration, Codable, Sendable {
         self.prefillChunkThresholdOverride = nil
         self.overrides = try c.decodeIfPresent(LanguageOverrides.self, forKey: .overrides)
         self.states = try c.decodeIfPresent([String: StateKind].self, forKey: .states)
+        self.ngramHash = try c.decodeIfPresent(NgramHashConfig.self, forKey: .ngramHash)
     }
 }
 

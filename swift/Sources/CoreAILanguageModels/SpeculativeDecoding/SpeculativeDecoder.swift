@@ -139,6 +139,63 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         self.adaptiveDraftCount = adaptiveDraftCount
     }
 
+    /// Throws when speculative decoding cannot apply `config`, naming every option it would drop.
+    ///
+    /// The target takes its argmax or samples with the temperature alone, so a filter, a penalty or a
+    /// bias would change the output. Options without effect pass: a filter under greedy decoding, a
+    /// top-p of 1, a penalty that is off.
+    package static func validateSamplingStrategy(_ config: SamplingConfiguration) throws {
+        var unsupported: [String] = []
+        if !config.isGreedy {
+            if config.topK != nil { unsupported.append("topK") }
+            if let topP = config.topP, topP < 1 { unsupported.append("topP") }
+            if config.minP != nil { unsupported.append("minP") }
+        }
+        if config.needsRepetitionPenalty { unsupported.append("repetitionPenalty") }
+        if (config.frequencyPenalty ?? 0) != 0 { unsupported.append("frequencyPenalty") }
+        if (config.presencePenalty ?? 0) != 0 { unsupported.append("presencePenalty") }
+        if config.needsLogitBias { unsupported.append("logitBias") }
+        switch config.backend {
+        case .default, .reference: break
+        case .bnns: unsupported.append("the 'bnns' sampler backend")
+        }
+        guard unsupported.isEmpty else {
+            throw InferenceRuntimeError.requestRefused(
+                "Speculative decoding does not support \(unsupported.joined(separator: ", ")) "
+                    + "(it decodes greedily or samples with the temperature alone).")
+        }
+    }
+
+    /// Run speculative decoding as `sampling` asks: greedy at temperature 0, else sampling at its
+    /// temperature, seeded when it has a seed.
+    ///
+    /// Throws before anything is prefilled when `sampling` holds an option that would be dropped (see
+    /// ``validateSamplingStrategy(_:)``), or when `constraint` is given without greedy decoding.
+    package func generate(
+        promptTokens: [Int32],
+        maxNewTokens: Int,
+        stopTokenIds: Set<Int32>,
+        sampling: SamplingConfiguration,
+        constraint: GrammarConstraint? = nil,
+        onPrefillReady: (() async throws -> Void)? = nil,
+        onToken: (Int32) -> Void
+    ) async throws -> Stats {
+        try Self.validateSamplingStrategy(sampling)
+        if sampling.isGreedy {
+            return try await generateGreedy(
+                promptTokens: promptTokens, maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
+                constraint: constraint, onPrefillReady: onPrefillReady, onToken: onToken)
+        }
+        guard constraint == nil else {
+            throw InferenceRuntimeError.requestRefused(
+                "Speculative decoding under a grammar needs greedy decoding (temperature 0).")
+        }
+        return try await generateSampling(
+            promptTokens: promptTokens, maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
+            temperature: sampling.temperature, seed: sampling.seed, onPrefillReady: onPrefillReady,
+            onToken: onToken)
+    }
+
     /// Run greedy speculative decoding (lossless; token-for-token identical to the
     /// target alone). See the type overview.
     ///
@@ -147,7 +204,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
     ///   target. A proposed token the grammar forbids cannot match the constrained argmax: it ends
     ///   acceptance early, which costs speed and never emits an invalid token. The caller passes a
     ///   session at its initial state, and the decoder leaves it at the end of the emitted stream.
-    package func generateGreedy(
+    func generateGreedy(
         promptTokens: [Int32],
         maxNewTokens: Int,
         stopTokenIds: Set<Int32>,
@@ -170,7 +227,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
     ///
     /// - Note: temperature-only (no top-k/top-p); those would have to be applied
     ///   consistently to both `p` and `q` to preserve the guarantee.
-    package func generateSampling(
+    func generateSampling(
         promptTokens: [Int32],
         maxNewTokens: Int,
         stopTokenIds: Set<Int32>,
@@ -188,7 +245,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
     /// Run speculative sampling with a generator made once for the run: a
     /// ``SeededRandomNumberGenerator`` when `seed` is set, so the same seed, prompt and models
     /// reproduce the same tokens, else the system generator.
-    package func generateSampling(
+    func generateSampling(
         promptTokens: [Int32],
         maxNewTokens: Int,
         stopTokenIds: Set<Int32>,
@@ -227,10 +284,6 @@ package final class SpeculativeDecoder: @unchecked Sendable {
             guard temperature > 0, temperature.isFinite else {
                 throw InferenceRuntimeError.invalidArgument(
                     "speculative sampling needs a positive finite temperature (got \(temperature))")
-            }
-            guard promptLookup == nil else {
-                throw InferenceRuntimeError.invalidArgument(
-                    "prompt lookup supplies no draft distribution, so it supports greedy decoding only")
             }
         }
         guard maxNewTokens > 0, !promptTokens.isEmpty else { return stats }
@@ -486,13 +539,14 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         proposal: DraftProposal, targetLogits: [[LogitsScalarType]],
         temperature: Double, rng: inout some RandomNumberGenerator
     ) throws -> (path: [Int], next: Int32) {
-        // An empty proposal (no draft fits, as at the end of the context) needs no draft logits: the
-        // round only samples the target's next token.
-        let draftLogits = proposal.logits ?? []
-        guard draftLogits.count >= proposal.tokens.count else {
+        // A proposal without draft logits (prompt lookup, a draft head) is a deterministic guess: a
+        // draw from a distribution with all its mass on the proposed token. The rule below then
+        // accepts the token with the target's probability for it, and on rejection samples the target
+        // with that token removed, so the output still follows the target's distribution.
+        let draftLogits = proposal.logits
+        if let draftLogits, draftLogits.count < proposal.tokens.count {
             throw InferenceRuntimeError.invalidState(
-                "Speculative sampling needs per-candidate draft logits; prompt lookup and drafters "
-                    + "that return none support greedy decoding only.")
+                "the drafter returned \(draftLogits.count) draft logit rows for \(proposal.tokens.count) tokens")
         }
         try Self.requireRows(targetLogits.count, for: proposal)
 
@@ -500,9 +554,24 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         var next: Int32 = 0
         var haveNext = false
         while accepted < proposal.tokens.count {
-            let p = SpeculativeMath.temperatureSoftmax(targetLogits[accepted], temperature: temperature)
-            let q = SpeculativeMath.temperatureSoftmax(draftLogits[accepted], temperature: temperature)
+            var p = SpeculativeMath.temperatureSoftmax(targetLogits[accepted], temperature: temperature)
             let x = Int(proposal.tokens[accepted])
+            guard let draftLogits else {
+                // Point mass at x: q(x) = 1, so x is accepted with probability p(x), and the residual
+                // norm(relu(p − q)) is p with x removed. Neither needs q itself.
+                guard x >= 0, x < p.count else {
+                    throw InferenceRuntimeError.invalidState(
+                        "draft token \(x) is outside the vocabulary (target \(p.count))")
+                }
+                if Double.random(in: 0..<1, using: &rng) < Double(p[x]) {
+                    accepted += 1
+                    continue
+                }
+                next = SpeculativeMath.sampleExcluding(x, from: &p, using: &rng)
+                haveNext = true
+                break
+            }
+            let q = SpeculativeMath.temperatureSoftmax(draftLogits[accepted], temperature: temperature)
             guard x >= 0, x < p.count, x < q.count else {
                 throw InferenceRuntimeError.invalidState(
                     "draft token \(x) is outside the vocabulary (target \(p.count), draft \(q.count))")

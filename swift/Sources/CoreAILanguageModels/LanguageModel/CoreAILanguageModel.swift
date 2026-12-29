@@ -43,6 +43,8 @@ public struct CoreAILanguageModel: LanguageModel {
     private let prefillChunkSizeConfig: Int?
     private let prefillChunkThresholdConfig: Int?
     fileprivate let samplingConfig: SamplingConfiguration
+    /// A set of optional overrides for sampling options.
+    public let samplingOverrides = SamplingOverrides()
     fileprivate let bundle: LanguageModelBundle
     fileprivate let tokenizer: any Tokenizer
     fileprivate let thinkingFormat: ThinkTagParser.Format
@@ -50,9 +52,11 @@ public struct CoreAILanguageModel: LanguageModel {
     private let supportsToolCalling: Bool
     fileprivate let supportsReasoning: Bool
     fileprivate let resources: ModelResources
-    /// All EOS-like token IDs beyond the tokenizer's main `eosTokenId` — e.g.
-    /// Gemma's `<end_of_turn>`, read from tokenizer_config.json at init, plus a
-    /// base-vocab `<|im_end|>` and this model's agentic `<|eot|>` when present.
+    /// All EOS-like token IDs beyond the tokenizer's main `eosTokenId`, resolved at init: the
+    /// turn-ending IDs the tokenizer files mark (e.g. Gemma's `<end_of_turn>`), the bundle's
+    /// `eos_token_ids` minus the main `eosTokenId` (e.g. Gemma 4's `<|tool_response>`), and this
+    /// model's agentic `<|eot|>` when present. The base-vocab `<|im_end|>` is not stored here;
+    /// `runtimeStopTokens` adds it at generation time.
     fileprivate let additionalEosTokenIds: Set<Int32>
     /// Most whitespace characters allowed between two JSON tokens in schema-guided generation from
     /// this model; nil when unlimited.
@@ -137,9 +141,11 @@ public struct CoreAILanguageModel: LanguageModel {
             if mode == .eager { try await resources.loadResources() }
         }()
 
-        let tokenizerLoadSpan = InstrumentsProfiler.beginTokenizerLoad(id: bundle.tokenizer)
-        let tokenizer = try await bundle.loadTokenizer()
-        tokenizerLoadSpan.end()
+        let tokenizer = try await InstrumentsProfiler.profile(
+            InstrumentsProfiler.beginTokenizerLoad(id: bundle.tokenizer)
+        ) {
+            try await bundle.loadTokenizer()
+        }
 
         try await engineLoad
         self.init(
@@ -147,7 +153,9 @@ public struct CoreAILanguageModel: LanguageModel {
             resources: resources, maxWhitespaceCount: maxWhitespaceCount)
     }
 
-    private init(
+    /// A model on `resources`. The executor a session builds from ``executorConfiguration`` finds
+    /// the resources registered for that configuration, which is how tests run on a mock engine.
+    init(
         configuration: CoreAIExecutor.Configuration,
         bundle: LanguageModelBundle,
         tokenizer: any Tokenizer,
@@ -167,19 +175,12 @@ public struct CoreAILanguageModel: LanguageModel {
         self.thinkingFormat = thinkingFormat
         self.toolCallDetection = toolCallDetection
         self.supportsToolCalling = toolCallDetection != nil
-        self.supportsReasoning = {
-            switch thinkingFormat {
-            case .agentic: return true
-            case .tagPair(let open, _): return tokenizer.vocabContains(open)
-            }
-        }()
+        self.supportsReasoning = Self.reasoningSupported(thinkingFormat, tokenizer: tokenizer)
         self.resources = resources
-        // Config-derived turn-end IDs. The base-vocab <|im_end|> baseline is
+        // Config-derived turn-end IDs: the tokenizer files' turn-ending IDs and the
+        // bundle's eos_token_ids. The base-vocab <|im_end|> baseline is
         // folded in at runtime by runtimeStopTokens.
-        var additional: Set<Int32> =
-            bundle.tokenizerPath.map {
-                LanguageConfig.additionalStopTokenIds(from: $0, tokenizer: tokenizer)
-            } ?? []
+        var additional = bundle.additionalStopTokenIds(tokenizer: tokenizer)
         // Agentic models stop on <|eot|> so the runner doesn't loop self->user
         // turns. This is text-adapter-specific, so it is folded in here rather
         // than in the shared resolver.
@@ -188,6 +189,22 @@ public struct CoreAILanguageModel: LanguageModel {
         }
         self.additionalEosTokenIds = additional
         self.maxWhitespaceCount = maxWhitespaceCount
+    }
+
+    /// Whether the model has the `.reasoning` capability: the format is agentic, its open marker is one
+    /// vocabulary token, or it is the pair the vocabulary probe found (Gemma's open marker is two tokens).
+    static func reasoningSupported(_ thinkingFormat: ThinkTagParser.Format, tokenizer: any Tokenizer) -> Bool {
+        switch thinkingFormat {
+        case .agentic: return true
+        case .tagPair(let open, _):
+            if tokenizer.vocabContains(open) { return true }
+        }
+        // The probe returns a `<think>` pair only when `<think>` is a vocabulary token, so a `<think>` pair
+        // here is its fallback, which means the vocabulary marks no thinking.
+        guard case .tagPair(let detectedOpen, let detectedClose) = detectThinkingFormat(using: tokenizer),
+            case .tagPair(let open, let close) = thinkingFormat
+        else { return false }
+        return detectedOpen == open && detectedClose == close && detectedOpen != "<think>"
     }
 
     // MARK: - Resource control
@@ -260,16 +277,28 @@ public struct CoreAILanguageModel: LanguageModel {
             if #available(FoundationModels 2.0, *) {
                 reasoningEffort = Self.reasoningEffortString(from: request.contextOptions.reasoningLevel)
             }
-            let promptTokens = Self.makeTokens(
-                from: Array(request.transcript),
-                using: model.tokenizer,
-                tools: request.enabledToolDefinitions,
-                toolCallDetection: model.toolCallDetection,
-                reasoningEffort: reasoningEffort,
-                component: "CoreAIExecutor"
-            )
-            guard !promptTokens.isEmpty else {
+
+            let toolPlan = try Self.toolCallingPlan(
+                mode: request.generationOptions.toolCallingMode, enabledTools: request.enabledToolDefinitions)
+
+            let promptTokens: [Int]
+            do {
+                promptTokens = try Self.makeTokens(
+                    from: Array(request.transcript),
+                    using: model.tokenizer,
+                    tools: toolPlan.renderedTools,
+                    toolCallDetection: model.toolCallDetection,
+                    reasoningEffort: reasoningEffort,
+                    component: "CoreAIExecutor"
+                )
+
                 tokenizationSpan.end()
+            } catch {
+                tokenizationSpan.end()
+                throw error
+            }
+
+            guard !promptTokens.isEmpty else {
                 throw LanguageModelError.unsupportedTranscriptContent(
                     .init(
                         unsupportedContent: Array(request.transcript),
@@ -277,12 +306,11 @@ public struct CoreAILanguageModel: LanguageModel {
                     )
                 )
             }
-            tokenizationSpan.end()
 
             CLILogger.log("Tokenized \(promptTokens.count) tokens", component: "CoreAIExecutor")
 
-            let effectiveSamplingConfig = makeSamplingConfig(
-                from: request.generationOptions, base: model.samplingConfig)
+            let effectiveSamplingConfig = try SamplingConfiguration.resolving(
+                request.generationOptions, base: model.samplingConfig, overrides: model.samplingOverrides)
             let defaultMaxTokens = model.supportsReasoning ? 2048 : 512
             let maxTokens = request.generationOptions.maximumResponseTokens ?? defaultMaxTokens
 
@@ -303,6 +331,8 @@ public struct CoreAILanguageModel: LanguageModel {
                             )
                         )
                     }
+                    try Self.checkContextFits(
+                        promptTokenCount: promptTokens.count, maxContextLength: engine.config.maxContextLength)
                     try await respondConstrained(
                         engine: engine,
                         model: model,
@@ -313,19 +343,105 @@ public struct CoreAILanguageModel: LanguageModel {
                         channel: channel
                     )
                 } else {
+                    try Self.checkContextFits(
+                        promptTokenCount: promptTokens.count, maxContextLength: engine.config.maxContextLength)
                     try await respondVanilla(
                         engine: engine,
                         model: model,
                         promptTokens: promptTokens,
                         samplingConfig: effectiveSamplingConfig,
                         maxTokens: maxTokens,
+                        toolPlan: toolPlan,
                         channel: channel
                     )
                 }
             }
         }
 
+        // MARK: - Tool calling mode
+
+        /// What a request's tool calling mode lets the model do.
+        struct ToolCallingPlan {
+            /// The tools rendered into the prompt.
+            var renderedTools: [Transcript.ToolDefinition]
+            /// Whether tool call markup in the reply becomes tool calls.
+            var parsesToolCalls: Bool
+        }
+
+        /// The plan for `GenerationOptions.toolCallingMode`.
+        ///
+        /// - `nil` and `.allowed`: the enabled tools are offered and tool calls are parsed, as before
+        ///   the option existed.
+        /// - `.disallowed`: no tool is rendered into the prompt, and tool call markup in the reply stays
+        ///   text, so the model cannot call a tool.
+        ///
+        /// - Throws: `LanguageModelError.unsupportedCapability` for `.required`, which decoding cannot
+        ///   enforce (the model may answer without calling a tool), and for a mode this adapter does
+        ///   not know.
+        static func toolCallingPlan(
+            mode: GenerationOptions.ToolCallingMode?, enabledTools: [Transcript.ToolDefinition]
+        ) throws(LanguageModelError) -> ToolCallingPlan {
+            guard let mode else { return ToolCallingPlan(renderedTools: enabledTools, parsesToolCalls: true) }
+            switch mode.kind {
+            case .allowed:
+                return ToolCallingPlan(renderedTools: enabledTools, parsesToolCalls: true)
+            case .disallowed:
+                return ToolCallingPlan(renderedTools: [], parsesToolCalls: false)
+            case .required:
+                throw LanguageModelError.unsupportedCapability(
+                    .init(
+                        capability: .toolCalling,
+                        debugDescription:
+                            "toolCallingMode .required is not supported: this model cannot be made to call a tool. "
+                            + "Use .allowed and check the response for a tool call."
+                    ))
+            @unknown default:
+                throw LanguageModelError.unsupportedCapability(
+                    .init(capability: .toolCalling, debugDescription: "Unknown toolCallingMode \(mode)."))
+            }
+        }
+
+        /// The parser that turns tool call markup in a reply into tool calls: nil when the model has no
+        /// tool call format, or when `plan` does not parse tool calls, so the markup stays text.
+        static func toolCallParser(for detection: ToolCallDetection?, plan: ToolCallingPlan) -> ToolCallParser? {
+            guard plan.parsesToolCalls, let detection else { return nil }
+            return ToolCallParser(
+                openMarker: detection.openMarker, closeMarker: detection.closeMarker, format: detection.format)
+        }
+
+        /// Throws `contextSizeExceeded` when a prompt of `promptTokenCount` tokens leaves no room for
+        /// a generated token within `maxContextLength`. The engines end such a prompt in different
+        /// ways (the pipelined engine throws its own error; the sequential and static-shape engines
+        /// end the reply before its first token), so the executor checks before generating.
+        static func checkContextFits(promptTokenCount: Int, maxContextLength: Int) throws(LanguageModelError) {
+            guard promptTokenCount < maxContextLength else {
+                throw LanguageModelError.contextSizeExceeded(
+                    .init(
+                        contextSize: maxContextLength,
+                        tokenCount: promptTokenCount,
+                        debugDescription:
+                            "The prompt is \(promptTokenCount) tokens, which leaves no room for a reply "
+                            + "in the model's \(maxContextLength)-token context."
+                    )
+                )
+            }
+        }
+
         // MARK: - Vanilla Generation (no schema)
+
+        /// The reasoning parser for a vanilla reply. When tools are offered, a tool call the model
+        /// writes before the close also ends the block, under the server's rule
+        /// (``ThinkTagParser/ExitMarker/forToolCalls(_:offered:)``). The session runs each call in
+        /// process through the app's tools, with no client to catch a draft, which is why a call the
+        /// reasoning drafts and then talks about stays reasoning.
+        static func makeThinkParser(
+            format: ThinkTagParser.Format, startsInReasoning: Bool, toolCallDetection: ToolCallDetection?,
+            offersTools: Bool
+        ) -> ThinkTagParser {
+            ThinkTagParser(
+                format: format, startsInReasoning: startsInReasoning,
+                exitMarker: ThinkTagParser.ExitMarker.forToolCalls(toolCallDetection, offered: offersTools))
+        }
 
         private func respondVanilla(
             engine: any InferenceEngine,
@@ -333,9 +449,11 @@ public struct CoreAILanguageModel: LanguageModel {
             promptTokens: [Int],
             samplingConfig: SamplingConfiguration,
             maxTokens: Int,
+            toolPlan: ToolCallingPlan,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             let tokenizer = model.tokenizer
+            let offersTools = !toolPlan.renderedTools.isEmpty
             let tokenStream = try await engine.generate(
                 with: promptTokens.map(Int32.init),
                 samplingConfiguration: samplingConfig,
@@ -343,14 +461,7 @@ public struct CoreAILanguageModel: LanguageModel {
             )
 
             let eosTokens = tokenizer.runtimeStopTokens(additional: model.additionalEosTokenIds)
-            // Incremental-decode buffer. After a clean emit, one token is
-            // retained as context for the next step (see below). During a
-            // multi-byte sequence that hasn't decoded cleanly yet, multiple
-            // tokens accumulate until the sequence is complete. In the steady
-            // state the buffer holds at most 2 tokens, so tokenizer.decode
-            // is O(1) per step.
-            var pendingTokens: [Int32] = []
-            var previousDecodedText: String = ""
+            var textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
             var tokenStep: Int = 0
             // Segments the decoded stream into `.text` and `.reasoning`
             // events on the fly. Reasoning content (model's chain-of-thought
@@ -361,15 +472,13 @@ public struct CoreAILanguageModel: LanguageModel {
             // model init from the tokenizer's known token ids. A chat template
             // that writes the open marker itself leaves the prompt inside the
             // block, so the stream starts as reasoning.
-            var thinkParser = ThinkTagParser(
+            var thinkParser = Self.makeThinkParser(
                 format: model.thinkingFormat,
                 startsInReasoning: ThinkTagParser.promptOpensReasoning(
-                    promptTokens, tokenizer: tokenizer, format: model.thinkingFormat))
+                    promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
+                toolCallDetection: model.toolCallDetection, offersTools: offersTools)
             // Routes tool call markup to .toolCalls(...) channel events.
-            // nil when the model's tokenizer has no tool call tokens.
-            var toolCallParser: ToolCallParser? = model.toolCallDetection.map {
-                ToolCallParser(openMarker: $0.openMarker, closeMarker: $0.closeMarker, format: $0.format)
-            }
+            var toolCallParser = Self.toolCallParser(for: model.toolCallDetection, plan: toolPlan)
             var generatedTokenCount: Int = 0
             var reasoningTokenCount: Int = 0
 
@@ -380,33 +489,18 @@ public struct CoreAILanguageModel: LanguageModel {
                     break
                 }
 
-                pendingTokens.append(token)
                 tokenStep += 1
                 generatedTokenCount += 1
 
                 let decodeSpan = InstrumentsProfiler.beginDecode(step: tokenStep)
-                let decodedText = tokenizer.decode(tokens: pendingTokens.map { Int($0) })
+                let delta = textDecoder.append(token)
                 decodeSpan.end()
 
-                let common = decodedText.commonPrefix(with: previousDecodedText)
-                let delta = String(decodedText.dropFirst(common.count))
-                // Check for replacement char on the full `decodedText`, not on
-                // `delta`. Some tokenizers emit one U+FFFD per attempted decode
-                // of an incomplete multi-byte sequence (rather than one per
-                // bad byte), so two consecutive partial tokens can produce
-                // identical "\u{FFFD}" strings — making `delta` empty and
-                // hiding the still-incomplete state. Checking `decodedText`
-                // catches that case.
-                let hasReplacementChar = decodedText.unicodeScalars.contains { $0 == "\u{FFFD}" }
-
-                if hasReplacementChar {
-                    // UTF-8 bytes don't form a clean character yet. Hold the
-                    // token and wait for the next iteration to extend the
-                    // buffer; don't drop or advance.
+                guard let delta else {
+                    // UTF-8 bytes don't form a clean character yet; a later token completes it.
                     await channel.send(
                         .response(action: .appendText("", tokenCount: 1))
                     )
-                    previousDecodedText = decodedText
                     continue
                 }
 
@@ -414,22 +508,12 @@ public struct CoreAILanguageModel: LanguageModel {
                     if case .reasoning = event { reasoningTokenCount += 1 }
                     await dispatch(event: event, toolCallParser: &toolCallParser, channel: channel)
                 }
+            }
 
-                // Retain the last token as O(1) context for the next decode.
-                // SentencePiece needs at least one prior token to infer the leading
-                // ▁ (space) on the following token; clearing to empty decodes each
-                // new token in isolation and drops inter-word spaces.
-                // Keeping one token bounds re-decode cost to 2 tokens per step.
-                // Safe for all supported tokenizers: decode([last]) is a prefix of
-                // decode([last, next]) when addPrefixSpace=true (Mistral, Llama, Qwen)
-                // and for ByteLevel tokenizers (GPT-2 style) where spaces are direct bytes.
-                if let last = pendingTokens.last {
-                    pendingTokens = [last]
-                    previousDecodedText = tokenizer.decode(tokens: [Int(last)])
-                } else {
-                    pendingTokens.removeAll(keepingCapacity: true)
-                    previousDecodedText = ""
-                }
+            // Text held back because it ended in U+FFFD; it goes through the parsers before they flush.
+            for event in thinkParser.consume(textDecoder.flush()) {
+                if case .reasoning = event { reasoningTokenCount += 1 }
+                await dispatch(event: event, toolCallParser: &toolCallParser, channel: channel)
             }
 
             // Flush parsers — drains any content held back waiting for a marker.
@@ -534,11 +618,9 @@ public struct CoreAILanguageModel: LanguageModel {
             maxTokens: Int,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
-            let schemaData = try JSONEncoder().encode(schema)
-
-            guard let jsonSchema = String(data: schemaData, encoding: .utf8) else {
-                preconditionFailure("GenerationSchema JSON encoding produced invalid UTF-8")
-            }
+            // The grammar generates properties in the order the schema lists them, which in
+            // GenerationSchema's own encoding changes from one process to the next.
+            let jsonSchema = try GrammarSchemaJSON.ordered(schema)
 
             let strategy: any DecodingStrategy
             if engine is any ConstrainedGenerationCapable {
@@ -561,7 +643,7 @@ public struct CoreAILanguageModel: LanguageModel {
                 inferenceEngine: engine,
                 samplingConfiguration: samplingConfig,
                 options: InferenceOptions(maxTokens: maxTokens),
-                stopSequences: stopSequences
+                decoderOptions: DecoderOptions(stopSequences: stopSequences)
             )
 
             // Bridge AsyncThrowingStream -> LanguageModelExecutorGenerationChannel
@@ -590,15 +672,57 @@ public struct CoreAILanguageModel: LanguageModel {
 
         // MARK: - Transcript → Tokens
 
-        /// Extracts plain text from a segment collection, joining with `separator`.
-        private static func textContent(
+        /// Extracts plain text from a segment collection, joining with `separator`. Throws
+        /// `unsupportedTranscriptContent` for an attachment or a segment kind it cannot read.
+        static func textContent(
             of segments: some Collection<Transcript.Segment>,
+            in entry: Transcript.Entry,
             separator: String = ""
-        ) -> String {
-            segments.compactMap {
-                if case .text(let t) = $0 { return t.content }
-                return nil
-            }.joined(separator: separator)
+        ) throws(LanguageModelError) -> String {
+            var textContents: [String] = []
+            for segment in segments {
+                switch segment {
+                case .attachment:
+                    throw LanguageModelError.unsupportedTranscriptContent(
+                        LanguageModelError.UnsupportedTranscriptContent(
+                            unsupportedContent: [entry],
+                            debugDescription:
+                                "CoreAILanguageModel is text-only and cannot read an attachment; "
+                                + "use CoreAIVisionLanguageModel for images."
+                        )
+                    )
+                case .structure(let structure):
+                    textContents.append(try textContent(of: structure, in: entry))
+                case .text(let text):
+                    textContents.append(text.content)
+                @unknown default:
+                    throw LanguageModelError.unsupportedTranscriptContent(
+                        LanguageModelError.UnsupportedTranscriptContent(
+                            unsupportedContent: [entry],
+                            debugDescription: "CoreAILanguageModel cannot read this kind of transcript segment."
+                        )
+                    )
+                }
+            }
+            return textContents.joined(separator: separator)
+        }
+
+        /// Extracts the JSON text from a StructuredSegment, in a deterministic format.
+        private static func textContent(
+            of segment: Transcript.StructuredSegment,
+            in entry: Transcript.Entry
+        ) throws(LanguageModelError) -> String {
+            let jsonString = segment.content.jsonString
+            guard let canonicalJSON = TemplateValues.canonicalJSON(jsonString) else {
+                throw LanguageModelError.unsupportedTranscriptContent(
+                    LanguageModelError.UnsupportedTranscriptContent(
+                        unsupportedContent: [entry],
+                        debugDescription: "Unable to parse structured segment '\(segment.schemaName)'."
+                    )
+                )
+            }
+
+            return canonicalJSON
         }
 
         /// Tool call entry for the assistant message's `tool_calls` array.
@@ -615,33 +739,25 @@ public struct CoreAILanguageModel: LanguageModel {
             }
         }
 
-        /// Converts transcript entries to tokens using the provided tokenizer.
-        ///
-        /// Handles all entry types including prior tool calls and tool outputs.
-        /// Tool definitions are forwarded to `applyChatTemplate` so the model
-        /// sees the available functions in the system prompt.
-        static func makeTokens(
-            from entries: [Transcript.Entry],
-            using tokenizer: any Tokenizer,
-            tools: [Transcript.ToolDefinition] = [],
-            toolCallDetection: ToolCallDetection? = nil,
-            reasoningEffort: String? = nil,
-            component: String = "CoreAIExecutor"
-        ) -> [Int] {
+        /// The chat-template messages for transcript entries: instructions as a system message,
+        /// prompts as user turns, responses as assistant turns, tool calls as an assistant turn's
+        /// `tool_calls`, and tool output as tool turns. Instructions, prompts and responses with no
+        /// text have no message, and prior reasoning is left out.
+        static func makeMessages(from entries: [Transcript.Entry]) throws(LanguageModelError) -> [Message] {
             var messages: [Message] = []
 
             for entry in entries {
                 switch entry {
                 case .instructions(let instructions):
-                    let text = textContent(of: instructions.segments, separator: "\n")
+                    let text = try textContent(of: instructions.segments, in: entry, separator: "\n")
                     if !text.isEmpty { messages.append(["role": "system", "content": text]) }
 
                 case .prompt(let prompt):
-                    let text = textContent(of: prompt.segments)
+                    let text = try textContent(of: prompt.segments, in: entry)
                     if !text.isEmpty { messages.append(["role": "user", "content": text]) }
 
                 case .response(let response):
-                    let text = textContent(of: response.segments)
+                    let text = try textContent(of: response.segments, in: entry)
                     if !text.isEmpty { messages.append(["role": "assistant", "content": text]) }
 
                 case .toolCalls(let toolCalls):
@@ -656,7 +772,7 @@ public struct CoreAILanguageModel: LanguageModel {
 
                 case .toolOutput(let output):
                     // Tool result turn.
-                    let content = textContent(of: output.segments)
+                    let content = try textContent(of: output.segments, in: entry)
                     messages.append([
                         "role": "tool",
                         "tool_call_id": output.id,
@@ -672,7 +788,23 @@ public struct CoreAILanguageModel: LanguageModel {
                     continue
                 }
             }
+            return messages
+        }
 
+        /// Converts transcript entries to tokens using the provided tokenizer.
+        ///
+        /// Handles all entry types including prior tool calls and tool outputs.
+        /// Tool definitions are forwarded to `applyChatTemplate` so the model
+        /// sees the available functions in the system prompt.
+        static func makeTokens(
+            from entries: [Transcript.Entry],
+            using tokenizer: any Tokenizer,
+            tools: [Transcript.ToolDefinition] = [],
+            toolCallDetection: ToolCallDetection? = nil,
+            reasoningEffort: String? = nil,
+            component: String = "CoreAIExecutor"
+        ) throws(LanguageModelError) -> [Int] {
+            var messages = try makeMessages(from: entries)
             if messages.isEmpty { return [] }
 
             let toolSpecs: [ToolSpec]? = tools.isEmpty ? nil : tools.compactMap { makeToolSpec(from: $0) }
@@ -686,9 +818,8 @@ public struct CoreAILanguageModel: LanguageModel {
 
             do {
                 CLILogger.log("Applying chat template via tokenizer", component: component)
-                // Reasoning effort is applied as template context. The server also emits the
-                // legacy `/no_think` literal for models that read it from the system prompt;
-                // this path relies on `enable_thinking`.
+                // Reasoning effort is applied as template context (`enable_thinking`), as the
+                // server does.
                 let extra = reasoningTemplateContext(reasoningEffort)
                 return try tokenizer.applyChatTemplate(
                     messages: messages, tools: toolSpecs,
@@ -790,18 +921,6 @@ public struct CoreAILanguageModel: LanguageModel {
                 case .object(let v): return v.mapValues(\.sendable)
                 }
             }
-        }
-
-        // MARK: - Helper Methods
-
-        private func makeSamplingConfig(
-            from options: GenerationOptions,
-            base: SamplingConfiguration
-        ) -> SamplingConfiguration {
-            if let temperature = options.temperature {
-                return SamplingConfiguration(temperature: temperature)
-            }
-            return base
         }
     }
 }

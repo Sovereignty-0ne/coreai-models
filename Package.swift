@@ -51,14 +51,23 @@ let package = Package(
                 "CoreAIObjectDetector"
             ]
         ),
+        .library(
+            name: "CoreAIEmbeddings",
+            targets: ["CoreAIEmbeddings"]
+        ),
+        .library(
+            name: "CoreAIDecisionModels",
+            targets: ["CoreAIDecisionModels"]
+        ),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.2.0"),
-        .package(url: "https://github.com/huggingface/swift-transformers", from: "1.1.0"),
-        // Also resolved through swift-transformers. Chat templates need 2.5.1: a stable key order in
-        // tojson (2.3.5), loop.previtem/nextitem (2.3.6), tojson written like json.dumps (2.5.0) and
-        // whitespace control on comment tags (2.5.1).
-        .package(url: "https://github.com/huggingface/swift-jinja.git", from: "2.5.1"),
+        .package(url: "https://github.com/huggingface/swift-transformers", from: "1.4.0"),
+        // Also resolved through swift-transformers (which allows below 4.0). Chat templates need 3.4.0:
+        // `| string` writes a mapping as Python's str() does (SmolLM3 lists its tools that way; 2.x
+        // wrote keys and strings unquoted), on top of 2.x's stable key order in tojson, loop.previtem
+        // and nextitem, tojson written like json.dumps and whitespace control on comment tags.
+        .package(url: "https://github.com/huggingface/swift-jinja.git", from: "3.4.0"),
         .package(url: "https://github.com/mlc-ai/xgrammar", exact: "0.2.2"),
         .package(url: "https://github.com/hummingbird-project/hummingbird", exact: "2.22.0"),
     ],
@@ -93,6 +102,32 @@ let package = Package(
             name: "CoreAIObjectDetector",
             dependencies: ["CoreAIShared"],
             path: "swift/Sources/CoreAIObjectDetector",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        // Embedding models
+        .target(
+            name: "CoreAIEmbeddings",
+            dependencies: [
+                "CoreAILMCommon",
+                "CoreAIShared",
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ],
+            path: "swift/Sources/CoreAIEmbeddings",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        // Decision models
+        .target(
+            name: "CoreAIDecisionModels",
+            dependencies: [
+                "CoreAIShared",
+                .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ],
+            path: "swift/Sources/CoreAIDecisionModels",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
             ]
@@ -175,7 +210,7 @@ let package = Package(
             publicHeadersPath: "include"
         ),
 
-        // Memory measurement shared by the CLI tools (not itself a tool)
+        // Memory measurement and options shared by the CLI tools (not itself a tool)
         .target(
             name: "CoreAIMemoryMeasurement",
             dependencies: [
@@ -208,9 +243,11 @@ let package = Package(
             dependencies: [
                 "CoreAILanguageModels",
                 "CoreAILMCommon",
+                "CoreAIMemoryMeasurement",
                 "CoreAIShared",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "Jinja", package: "swift-jinja"),
             ],
             path: "swift/Sources/Tools/llm-server",
             swiftSettings: [
@@ -237,6 +274,17 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "swift/Sources/Tools/object-detector",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        .executableTarget(
+            name: "decision-runner",
+            dependencies: [
+                "CoreAIDecisionModels",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "swift/Sources/Tools/decision-runner",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
             ]
@@ -327,7 +375,13 @@ let package = Package(
             ],
             path: "swift/Tests/LanguageModelsTests",
             resources: [
-                .copy("Resources/MinimalTokenizer")
+                .copy("Resources/MinimalTokenizer"),
+                .copy("Resources/QwenSplitTokenizer"),
+                .copy("Resources/hybridagent_latent_reasoning.json"),
+                .copy("Resources/qwen4_language_metadata.json"),
+                .copy("Resources/qwen4_ngram_golden.json"),
+                .copy("Resources/qwen4_ngram_hf_golden.json"),
+                .copy("Resources/mrope_reference.json"),
             ],
             swiftSettings: [
                 .enableExperimentalFeature("Lifetimes")
@@ -408,6 +462,28 @@ let package = Package(
             path: "swift/Tests/GuidedGenerationTests",
             linkerSettings: [
                 .linkedLibrary("c++")
+            ]
+        ),
+        .testTarget(
+            name: "EmbeddingsTests",
+            dependencies: [
+                "CoreAIEmbeddings",
+                "CoreAIShared",
+            ],
+            path: "swift/Tests/EmbeddingsTests",
+            resources: [
+                .copy("Resources/Bundles")
+            ]
+        ),
+        .testTarget(
+            name: "DecisionModelTests",
+            dependencies: [
+                "CoreAIDecisionModels",
+                "CoreAIShared",
+            ],
+            path: "swift/Tests/DecisionModelTests",
+            resources: [
+                .copy("Resources/gliner2_5_decide_reference.json")
             ]
         ),
         .testTarget(

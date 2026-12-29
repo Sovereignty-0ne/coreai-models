@@ -24,9 +24,11 @@ enum PrefillStrategy {
 ///
 /// The decoder `.aimodel` has:
 /// - **2 inputs**: token IDs (`input_ids`, Int32) or, for a vision-language model, token
-///   embeddings (`inputs_embeds` / `in_embeddings`, Float16); plus `position_ids` (Int32)
+///   embeddings (`inputs_embeds` / `in_embeddings`, Float16); plus `position_ids` (Int32). A text
+///   decoder may also take `attn_mask` and `ngram_ids` (hashed n-gram row ids, computed from the
+///   bundle's `language.ngram_hash` by ``NgramIdsInputHandler``)
 /// - **1 output**: `logits` (Float16)
-/// - **2–4 states**: KV cache pair + optional persistent states (hybrid models), updated in-place
+/// - **2+ states**: KV cache pair + optional persistent states (hybrid models), updated in-place
 ///
 /// KV cache NDArrays start small (256 tokens) and grow dynamically with 2× expansion.
 /// Passed as `states` on every forward pass; the model graph updates them in-place.
@@ -81,6 +83,10 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
     // Vision encoder + projector, present for vision-language models.
     private let visionFrontEnd: VisionFrontEnd?
 
+    // Whether the graph takes `ngram_ids`, which the per-session input handler computes from the
+    // tokens it has run. The batched paths build their own inputs and refuse such a graph.
+    private let takesNgramIds: Bool
+
     /// The vision configuration of a vision-language model, `nil` for a text model.
     public var visionConfig: VisionConfig? { visionFrontEnd?.visionConfig }
 
@@ -134,9 +140,10 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
     }
 
     /// True when the graph has an attention-mask input and a batch dimension above 1, static or
-    /// dynamic.
+    /// dynamic, and no `ngram_ids` input (batched forwards refuse it).
     package var supportsBatching: Bool {
-        functionDescriptor.inputNames.contains(where: InputLayout.knownAttnMaskNames.contains)
+        !takesNgramIds
+            && functionDescriptor.inputNames.contains(where: InputLayout.knownAttnMaskNames.contains)
             && maxBatchCapacity > 1
     }
 
@@ -157,11 +164,11 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         let visionConfig: VisionConfig
     }
 
-    /// Checks the decoder's state count: a KV cache pair plus up to two persistent states.
+    /// Checks the decoder's state count: a KV cache pair plus any number of persistent states.
     static func validateStateNames(_ stateNames: [String], outputNames: [String] = []) throws {
-        guard stateNames.count >= 2 && stateNames.count <= 4 else {
+        guard stateNames.count >= 2 else {
             throw InferenceRuntimeError.invalidOutputType(
-                "Expected 2–4 states (KV cache + optional persistent states), got \(stateNames.count): "
+                "Expected at least 2 states (KV cache + optional persistent states), got \(stateNames.count): "
                     + "states=\(stateNames), outputs=\(outputNames)")
         }
     }
@@ -188,15 +195,17 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         }
         self.functionDescriptor = descriptor
 
-        // Validate model architecture: 2 inputs (3 with `attn_mask`), 1+ output, at least KV cache pair.
-        // Hybrid models may declare additional persistent fixed-shape states.
+        // Validate model architecture: 2 inputs (plus `attn_mask` and `ngram_ids` when present), 1+ output,
+        // at least KV cache pair. Hybrid models may declare additional persistent fixed-shape states.
         let hasAttnMask = descriptor.inputNames.contains(where: InputLayout.knownAttnMaskNames.contains)
-        guard descriptor.inputNames.count == 2 || (descriptor.inputNames.count == 3 && hasAttnMask)
-        else {
+        let ngram = try NgramHasher.resolve(descriptor: descriptor, config: config.ngramHash)
+        let expectedInputCount = 2 + (hasAttnMask ? 1 : 0) + (ngram != nil ? 1 : 0)
+        guard descriptor.inputNames.count == expectedInputCount else {
             throw InferenceRuntimeError.invalidInputType(
-                "Expected 2 inputs (or 3 with attn_mask), got \(descriptor.inputNames.count): "
+                "Expected 2 inputs (plus attn_mask and ngram_ids when present), got \(descriptor.inputNames.count): "
                     + "\(descriptor.inputNames)")
         }
+        self.takesNgramIds = ngram != nil
         guard descriptor.outputNames.count >= 1 else {
             throw InferenceRuntimeError.invalidOutputType(
                 "Expected at least 1 output, got \(descriptor.outputNames.count): \(descriptor.outputNames)")
@@ -218,8 +227,20 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
             hasNonTruncatableStates: stateHandlers.hasNonTruncatableStates
         )
 
+        // Load the prefill graph first: the input layout plans prefill on it only if it is loaded.
+        self.prefillFunction = try loadPrefillGraph(
+            from: model, matching: descriptor, mainName: config.function, policy: options.prefillGraphPolicy,
+            weightBytes: preparedModel.weightBytes)
+        if self.prefillFunction != nil {
+            CLILogger.log("Found '\(prefillGraphFunctionName)' graph — prefill skips the LM head")
+        }
+
         let logitsName: String
         if let vision {
+            guard ngram == nil else {
+                throw InferenceRuntimeError.invalidArgument(
+                    "Vision-language decoders with an '\(NgramHasher.inputName)' input are not supported")
+            }
             // Vision-language decoder: token embeddings in, from `embed_tokens` plus the image
             // scatter-merge in the input handler.
             // TODO: Support engine-managed sliding rings (compact position_ids, ring-bounded image prefill).
@@ -273,6 +294,7 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         } else {
             let layout = try InputLayout.analyze(
                 model: model, functionName: config.function, config: config,
+                hasPrefillGraph: self.prefillFunction != nil,
                 useCompactPositionIds: stateHandlers.isAllSlidingCache)
 
             logitsName = layout.logitsName
@@ -310,7 +332,9 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
                     positionIdsDescriptor: posIdsDesc,
                     useCompactPositionIds: compactPositions
                 )
-                return CompositeInputHandler(base: tokenHandler, extras: maskExtras)
+                let handler = CompositeInputHandler(base: tokenHandler, extras: maskExtras)
+                guard let ngram else { return handler }
+                return NgramIdsInputHandler(base: handler, hasher: ngram.hasher, descriptor: ngram.descriptor)
             }
             self.visionFrontEnd = nil
         }
@@ -336,12 +360,6 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         }
 
         // Load inference function
-        self.prefillFunction = try loadPrefillGraph(
-            from: model, matching: descriptor, mainName: config.function)
-        if self.prefillFunction != nil {
-            CLILogger.log("Found '\(prefillGraphFunctionName)' graph — prefill skips the LM head")
-        }
-
         guard let fn = try model.loadFunction(named: config.function) else {
             throw InferenceRuntimeError.genericError(
                 "Cannot load function '\(config.function)'")
@@ -531,11 +549,16 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         package let decodeSeconds: Double
     }
 
-    /// Throws for a vision-language decoder, whose graph takes embeddings, not token IDs.
+    /// Throws for a vision-language decoder, whose graph takes embeddings, not token IDs, and for a
+    /// graph with an `ngram_ids` input, which the batched paths don't build.
     private func requireBatchableDecoder() throws {
         guard visionFrontEnd == nil else {
             throw InferenceRuntimeError.invalidState(
                 "Batched decode does not support vision-language models (\(config.name))")
+        }
+        guard !takesNgramIds else {
+            throw InferenceRuntimeError.invalidState(
+                "Batched decode does not support graphs with an '\(NgramHasher.inputName)' input (\(config.name))")
         }
     }
 
@@ -653,6 +676,10 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         startPositions: [Int],
         session: GenerationSessionState
     ) async throws -> NDArray {
+        guard !takesNgramIds else {
+            throw InferenceRuntimeError.invalidState(
+                "Batched decode does not support graphs with an '\(NgramHasher.inputName)' input (\(config.name))")
+        }
         precondition(!tokensPerRow.isEmpty, "a batched forward requires at least one row")
         let n = tokensPerRow.count
         precondition(startPositions.count == n, "one start position per row")
@@ -742,7 +769,8 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         try requireBatchableDecoder()
         guard prefillFunction != nil else {
             throw InferenceRuntimeError.invalidState(
-                "batched prefill requires an asset with a '\(prefillGraphFunctionName)' graph")
+                "batched prefill requires the '\(prefillGraphFunctionName)' graph, which this asset lacks or "
+                    + "--prefill-graph did not load")
         }
         guard session.kvCache is GrowingNDArrayState else {
             throw InferenceRuntimeError.invalidState(
@@ -772,7 +800,8 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
     func prefillPiece(_ tokens: ArraySlice<Int32>, scratch: GenerationSessionState) async throws {
         guard let prefillFn = prefillFunction else {
             throw InferenceRuntimeError.invalidState(
-                "batched prefill requires an asset with a '\(prefillGraphFunctionName)' graph")
+                "batched prefill requires the '\(prefillGraphFunctionName)' graph, which this asset lacks or "
+                    + "--prefill-graph did not load")
         }
         var remaining = tokens
         for size in prefillChunkSizes(
@@ -1191,8 +1220,8 @@ extension CoreAISequentialEngine {
     /// Prefix-cache plan for a request of `tokens` whose first `commonPrefix` match the session
     /// history. `imageTokenId` is `nil` for a text model.
     ///
-    /// A vision-language session follows `visionPrefixResetPlan`, cutting the match at the first
-    /// image placeholder for a multimodal request. A text-only request throws when `tokens` hold
+    /// A vision-language session cuts the match at the first image placeholder for a multimodal
+    /// request before running `prefixResetPlan`. A text-only request throws when `tokens` hold
     /// an image placeholder at or past the position it resumes from, since that image is not in
     /// the KV cache. A request also throws when it would resume partway through a cached image, and
     /// a multimodal request throws when its placeholders after the resume point don't match
@@ -1210,38 +1239,35 @@ extension CoreAISequentialEngine {
         ringCapacity: Int? = nil
     ) throws -> (resetTo: Int?, prefixHitCount: Int) {
         var plan: (resetTo: Int?, prefixHitCount: Int) = (nil, 0)
-        if historyCount > 0 {
-            if let imageTokenId {
-                plan = visionPrefixResetPlan(
-                    reusablePrefix: isMultimodal
-                        ? reusablePrefix(commonPrefix: commonPrefix, tokens: tokens, imageTokenId: imageTokenId)
-                        : commonPrefix,
-                    historyCount: historyCount, processedTokenCount: processedTokenCount, inputCount: tokens.count,
-                    hasNonTruncatableStates: hasNonTruncatableStates, ringCapacity: ringCapacity)
-            } else {
-                plan = prefixResetPlan(
-                    commonPrefix: commonPrefix, historyCount: historyCount, processedTokenCount: processedTokenCount,
-                    inputCount: tokens.count, hasNonTruncatableStates: hasNonTruncatableStates,
-                    ringCapacity: ringCapacity)
-            }
+        if historyCount > 0 || processedTokenCount > 0 {
+            let effectivePrefix =
+                if let imageTokenId, isMultimodal {
+                    reusablePrefix(commonPrefix: commonPrefix, tokens: tokens, imageTokenId: imageTokenId)
+                } else {
+                    commonPrefix
+                }
+            plan = prefixResetPlan(
+                commonPrefix: effectivePrefix, historyCount: historyCount,
+                processedTokenCount: processedTokenCount, inputCount: tokens.count,
+                hasNonTruncatableStates: hasNonTruncatableStates, ringCapacity: ringCapacity)
         }
         guard let imageTokenId else { return plan }
         let resumeAt = plan.resetTo ?? processedTokenCount
         if resumeAt > 0, resumeAt < historyTokens.count,
             historyTokens[resumeAt - 1] == imageTokenId, historyTokens[resumeAt] == imageTokenId
         {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "The prompt matches the cached history only partway through an image, at position \(resumeAt). "
                     + "Its image placeholders must match the cached image's.")
         }
         let newPlaceholders = tokens.dropFirst(resumeAt).count(where: { $0 == imageTokenId })
         if !isMultimodal, newPlaceholders > 0 {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "The prompt has image placeholder tokens from position \(resumeAt) on that are not in the KV cache. "
                     + "Pass the image with generate(with:tokens:samplingConfiguration:inferenceOptions:).")
         }
         if let embeddedTokenCount, newPlaceholders != embeddedTokenCount {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "The prompt has \(newPlaceholders) image placeholder tokens from position \(resumeAt) on, "
                     + "but the embeddings cover \(embeddedTokenCount).")
         }
@@ -1263,8 +1289,11 @@ extension CoreAISequentialEngine {
     /// current cursor state, decides how far to rewind the KV cache and what to
     /// report as the prefix hit count. `resetTo == nil` means no reset is needed.
     ///
-    /// Extracted so the four-way routing can be unit-tested without a compiled model;
-    /// the logic is equivalent to the inline decision it replaced.
+    /// On divergence (`commonPrefix < inputCount` and shorter than the cached
+    /// history/cursor), rewinds to `commonPrefix` so the shared prefix stays in the
+    /// KV cache, falling back to a full reset (`0`) when `commonPrefix == 0`, the
+    /// session has non-truncatable recurrent state, or a sliding-window ring has
+    /// wrapped past `commonPrefix`.
     static func prefixResetPlan(
         commonPrefix: Int,
         historyCount: Int,
@@ -1273,18 +1302,27 @@ extension CoreAISequentialEngine {
         hasNonTruncatableStates: Bool,
         ringCapacity: Int? = nil
     ) -> (resetTo: Int?, prefixHitCount: Int) {
+        guard historyCount > 0 || processedTokenCount > 0 else {
+            return (nil, 0)
+        }
         if hasNonTruncatableStates {
             // Hybrid model: recurrent state can't be partially rewound.
             // Full reset and replay the entire prompt.
-            if commonPrefix < historyCount || processedTokenCount >= inputCount {
+            if commonPrefix < historyCount || commonPrefix < processedTokenCount || processedTokenCount >= inputCount {
                 return (0, 0)
             }
             return (nil, 0)
-        } else if commonPrefix < inputCount && commonPrefix < historyCount {
-            // Divergence: input differs from history. Full reset needed.
-            return (0, commonPrefix)
+        } else if commonPrefix < inputCount && (commonPrefix < historyCount || commonPrefix < processedTokenCount) {
+            // Divergence (or unrecorded trailing steps): rewind to the shared prefix when safe.
+            guard commonPrefix > 0,
+                StateHandlerFactory.ringRewindIsSafe(
+                    from: processedTokenCount, to: commonPrefix, ringCapacity: ringCapacity)
+            else {
+                return (0, 0)
+            }
+            return (commonPrefix, commonPrefix)
         } else if processedTokenCount >= inputCount {
-            // Pure extension: all input tokens match history. Rewind for seeding.
+            // All input tokens match history: rewind one token so prefill reseeds sampling.
             let target = Swift.max(0, commonPrefix - 1)
             guard
                 StateHandlerFactory.ringRewindIsSafe(
@@ -1297,33 +1335,6 @@ extension CoreAISequentialEngine {
         } else {
             return (nil, commonPrefix)
         }
-    }
-
-    /// Prefix-cache plan for a vision-language session.
-    ///
-    /// `reusablePrefix` is the history match, cut at its first image placeholder for a multimodal
-    /// request. A request with tokens past a `reusablePrefix` shorter than the history rewinds to
-    /// `reusablePrefix`, keeping the cached KV before it, images included. A hybrid session resets to
-    /// 0 instead, as does a rewind past a wrapped sliding ring. Every other request follows
-    /// `prefixResetPlan`.
-    static func visionPrefixResetPlan(
-        reusablePrefix: Int,
-        historyCount: Int,
-        processedTokenCount: Int,
-        inputCount: Int,
-        hasNonTruncatableStates: Bool,
-        ringCapacity: Int? = nil
-    ) -> (resetTo: Int?, prefixHitCount: Int) {
-        guard reusablePrefix < historyCount, reusablePrefix < inputCount, !hasNonTruncatableStates else {
-            return prefixResetPlan(
-                commonPrefix: reusablePrefix, historyCount: historyCount, processedTokenCount: processedTokenCount,
-                inputCount: inputCount, hasNonTruncatableStates: hasNonTruncatableStates, ringCapacity: ringCapacity)
-        }
-        guard reusablePrefix > 0,
-            StateHandlerFactory.ringRewindIsSafe(
-                from: processedTokenCount, to: reusablePrefix, ringCapacity: ringCapacity)
-        else { return (0, 0) }
-        return (reusablePrefix, reusablePrefix)
     }
 }
 

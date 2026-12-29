@@ -7,6 +7,8 @@
 
 import argparse
 import logging
+import os
+import sys
 from pathlib import Path
 from typing import get_args
 
@@ -21,6 +23,7 @@ from coreai_models.diffusion.presets import (
 from coreai_models.diffusion.presets import (
     PRESETS as DIFFUSION_PRESETS,
 )
+from coreai_models.export.paths import default_export_dir, find_repo_root
 from coreai_models.export.pipeline import AttentionMaskMode, ExportConfig, export_model
 from coreai_models.export.presets import ALL_PRESET_NAMES, IOS_PRESETS, MACOS_PRESETS, list_presets
 from coreai_models.export.presets import (
@@ -34,25 +37,6 @@ from coreai_models.model_registry import (
     try_lookup_preset_by_hf_id,
 )
 from coreai_models.models.registry import list_models as list_llm_models
-
-
-def _find_repo_root() -> Path | None:
-    """Walk up from this file to find the workspace root (where pyproject.toml + python/ live).
-
-    Returns None when running from a pip-installed wheel (no enclosing repo checkout).
-    """
-    d = Path(__file__).resolve().parent
-    while d != d.parent:
-        if (d / "pyproject.toml").exists() and (d / "python").exists():
-            return d
-        d = d.parent
-    return None
-
-
-def _default_output_dir() -> str:
-    """Resolve exports/ relative to the workspace root (where pyproject.toml lives)."""
-    root = _find_repo_root()
-    return str(root / "exports") if root is not None else "exports"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -216,6 +200,15 @@ def build_parser() -> argparse.ArgumentParser:
             "(requires the optional 'modelscope' extra: uv run --extra modelscope)."
         ),
     )
+    parser.add_argument(
+        "--stream-weights",
+        action="store_true",
+        help=(
+            "macOS only. Lets a 48 GB Mac export Qwen4: the load and the export stream the "
+            "weights, and the bundle is the same as without the flag. The export re-runs once "
+            "with MallocLargeCache=0 (see COREAI_EXPORT_REEXEC). Default: off."
+        ),
+    )
     return parser
 
 
@@ -310,7 +303,7 @@ def _resolve_registry_compression_config(relpath: str, variant: str) -> tuple[ob
     source tree and is not shipped with the wheel, so this only works when
     running from a coreai-models checkout.
     """
-    root = _find_repo_root()
+    root = find_repo_root()
     if root is None:
         raise SystemExit(
             f"Registry preset references {relpath}, but the YAML lives in "
@@ -366,7 +359,7 @@ def _resolve_export_config(args: argparse.Namespace) -> ExportConfig:
     compression = args.compression
     compute_precision = args.compute_precision
     max_context_length = args.max_context_length
-    output_dir = args.output_dir or _default_output_dir()
+    output_dir = args.output_dir or str(default_export_dir())
     registry_compression_config: str | None = None  # repo-root-relative path, e.g. models/qwen3/...
 
     preset = None
@@ -386,6 +379,14 @@ def _resolve_export_config(args: argparse.Namespace) -> ExportConfig:
     else:
         # HuggingFace ID — check if we have a matching preset for defaults
         preset = try_lookup_preset_by_hf_id(args.model, model_type="llm", variant=args.platform)
+
+    if preset is not None and preset.export_script is not None:
+        # Not an error, so a batch run over the registry goes on to its next model.
+        print(
+            f"Skipping {preset.short_name} ({preset.variant}): it exports through its own script, "
+            f"not coreai.llm.export:\n  uv run {preset.export_script} --model {preset.hf_id}"
+        )
+        raise SystemExit(0)
 
     if preset is not None:
         hf_model_id = preset.hf_id
@@ -457,7 +458,65 @@ def _resolve_export_config(args: argparse.Namespace) -> ExportConfig:
         attention_mask_mode=attention_mask_mode,
         dynamic_max_batch_size=args.dynamic_batch_size,
         backend=args.backend or "huggingface",
+        stream_weights=args.stream_weights,
     )
+
+
+def _print_dry_run(config: ExportConfig) -> None:
+    """Print the resolved export config without exporting."""
+    print("Dry run — resolved export config:")
+    print(f"  model:              {config.hf_model_id}")
+    print(f"  platform:           {config.variant}")
+    print(f"  compression:        {config.compression}")
+    if config.quantization_mode is not None:
+        print(f"  quantization_mode:  {config.quantization_mode}")
+    print(f"  compute_precision:  {config.compute_precision}")
+    if config.max_context_length:
+        print(f"  max_context_length: {config.max_context_length}")
+    if config.backend != "huggingface":
+        print(f"  download_backend:   {config.backend}")
+    print(f"  output_dir:         {config.output_dir}")
+    if config.output_name:
+        print(f"  output_name:        {config.output_name}")
+    if config.num_layers:
+        print(f"  num_layers:         {config.num_layers}")
+    print(f"  overwrite:          {config.overwrite}")
+    print(f"  include_debug_info: {config.include_debug_info}")
+    if config.with_drafter:
+        print("  with_drafter:       True")
+    if config.emits_attn_mask:
+        print(f"  attention_mask:     {config.attention_mask_mode.value}")
+    if config.dynamic_max_batch_size is not None:
+        print(f"  dynamic_batch_size: {config.dynamic_max_batch_size}")
+    if config.variant == "iOS":
+        print(f"  disable_embedding_quantization: {config.disable_embedding_quantization}")
+    if config.stream_weights:
+        print("  stream_weights:     True")
+
+
+#: Set in the environment of the re-executed export, so it runs once and never loops.
+REEXEC_GUARD_ENV = "COREAI_EXPORT_REEXEC"
+
+
+def _reexec_with_small_malloc_cache() -> None:
+    """Run this export again, once, with the allocator's large-block cache off.
+
+    libmalloc keeps freed large allocations, so a tensor freed in one phase still counts toward
+    the footprint of the next, and the cache's size is not released to other allocations. With
+    ``MallocLargeCache=0`` a freed block is returned at once. The values do not change.
+
+    Does nothing off macOS (the allocator is libmalloc only), if ``MallocLargeCache`` is already
+    set so the user's choice wins, or if this process is the re-executed one. An export from
+    Python does not re-run: set ``MallocLargeCache=0`` in the environment for that.
+    """
+    if sys.platform != "darwin":
+        return
+    if "MallocLargeCache" in os.environ or os.environ.get(REEXEC_GUARD_ENV) == "1":
+        return
+    logging.getLogger(__name__).info("Re-running the export with MallocLargeCache=0.")
+    env = {**os.environ, "MallocLargeCache": "0", REEXEC_GUARD_ENV: "1"}
+    module = "coreai_models.llm.export"
+    os.execve(sys.executable, [sys.executable, "-m", module, *sys.argv[1:]], env)
 
 
 def main() -> None:
@@ -515,29 +574,11 @@ def main() -> None:
     config = _resolve_export_config(args)
 
     if args.dry_run:
-        print("Dry run — resolved export config:")
-        print(f"  model:              {config.hf_model_id}")
-        print(f"  platform:           {config.variant}")
-        print(f"  compression:        {config.compression}")
-        if config.quantization_mode is not None:
-            print(f"  quantization_mode:  {config.quantization_mode}")
-        print(f"  compute_precision:  {config.compute_precision}")
-        if config.max_context_length:
-            print(f"  max_context_length: {config.max_context_length}")
-        if config.backend != "huggingface":
-            print(f"  download_backend:   {config.backend}")
-        print(f"  output_dir:         {config.output_dir}")
-        if config.output_name:
-            print(f"  output_name:        {config.output_name}")
-        if config.num_layers:
-            print(f"  num_layers:         {config.num_layers}")
-        print(f"  overwrite:          {config.overwrite}")
-        print(f"  include_debug_info: {config.include_debug_info}")
-        if config.with_drafter:
-            print("  with_drafter:       True")
-        if config.variant == "iOS":
-            print(f"  disable_embedding_quantization: {config.disable_embedding_quantization}")
+        _print_dry_run(config)
         return
+
+    if config.stream_weights:
+        _reexec_with_small_malloc_cache()
 
     result = export_model(config)
     print(f"Export complete: {result}")

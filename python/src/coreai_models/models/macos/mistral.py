@@ -11,7 +11,7 @@ from transformers.models.mistral.modeling_mistral import (
 )
 from typing_extensions import Self, override
 
-from coreai_models._hf import resolve_rope_theta
+from coreai_models._hf import is_default_rope_scaling, resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLM
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.primitives.macos.mlp import MLP
@@ -39,7 +39,18 @@ class Attention(nn.Module):
         )
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
-        self.sdpa = SDPA(is_causal=True)
+        # Same predicate as HF's sliding_window_causal_mask_function
+        # (q_idx - W < k_idx <= q_idx). A window at least as wide as the
+        # context is the full causal mask, which is Mistral-7B-Instruct-v0.3
+        # (sliding_window is null) and any export whose context was shortened
+        # to the window.
+        sliding_window = getattr(config, "sliding_window", None)
+        max_pos = getattr(config, "max_position_embeddings", None)
+        if sliding_window and max_pos and sliding_window < max_pos:
+            self.sdpa = SDPA(is_causal=True, window_size=sliding_window)
+        else:
+            self.sdpa = SDPA(is_causal=True)
+        assert is_default_rope_scaling(config), f"unsupported rope_scaling: {config.rope_scaling}"
         self.rope = initialize_rope(base=resolve_rope_theta(config))
 
     def forward(

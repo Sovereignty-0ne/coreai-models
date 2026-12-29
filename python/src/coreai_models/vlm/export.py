@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,11 +35,13 @@ import torch
 import torch.nn as nn
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig
 
 from coreai_models._constants import DEFAULT_INCLUDE_DEBUG_INFO
+from coreai_models.export.bundle import write_tokenizer
 from coreai_models.export.macos import export_to_coreai
 from coreai_models.export.metadata import build_aimodel_metadata
+from coreai_models.export.paths import default_export_dir
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLMEmbeddings
 from coreai_models.models.macos.muse_glimmer_vision import MuseGlimmerVisionModel
 from coreai_models.models.macos.qwen3_vl import Qwen3VLForCausalLMEmbeddings
@@ -76,8 +79,55 @@ class VLMSpec:
         """Visual tokens after spatial merge, e.g. (448/16/2)**2 = 196."""
         return (self.image_size // self.patch_size // self.spatial_merge_size) ** 2
 
+    def export(self, args: argparse.Namespace, parser: argparse.ArgumentParser) -> Path:
+        if args.platform is not None:
+            parser.error("--platform is supported for PaddleOCR only")
+        return asyncio.run(_run(self, args))
 
-SUPPORTED_MODELS: dict[str, VLMSpec] = {
+
+@dataclass(frozen=True)
+class CustomVLMRecipe:
+    """A VLM with its own export pipeline and bundle layout."""
+
+    hf_model_id: str
+    export: Callable[[argparse.Namespace, argparse.ArgumentParser], Path]
+
+
+def _export_paddleocr(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Path:
+    from coreai_models.export.paddleocr_vl.export import COMPRESSION_PRESETS, export_bundle
+
+    preset = "int8" if args.compression is None else args.compression
+
+    if (
+        args.num_layers is not None
+        or args.skip_vision
+        or args.overwrite
+        or args.num_frames != 1
+        or preset not in COMPRESSION_PRESETS
+        or args.max_context_length != parser.get_default("max_context_length")
+    ):
+        parser.error(
+            "PaddleOCR supports --platform, --output-dir, --include-debug-info, "
+            "and --compression none, int4, or int8."
+        )
+    return export_bundle(
+        Path(args.output_dir) if args.output_dir else default_export_dir(),
+        platform=args.platform or "macOS",
+        preset=preset,
+        include_debug_info=args.include_debug_info,
+        model_id=SUPPORTED_MODELS[args.model].hf_model_id,
+    )
+
+
+SUPPORTED_MODELS: dict[str, VLMSpec | CustomVLMRecipe] = {
+    "paddleocr-vl-1.6": CustomVLMRecipe(
+        hf_model_id="PaddlePaddle/PaddleOCR-VL-1.6",
+        export=_export_paddleocr,
+    ),
+    "paddleocr-vl-1.8": CustomVLMRecipe(
+        hf_model_id="PaddlePaddle/PaddleOCR-VL-1.8",
+        export=_export_paddleocr,
+    ),
     "qwen3-vl": VLMSpec(
         short_name="qwen3-vl",
         hf_model_id="Qwen/Qwen3-VL-2B-Instruct",
@@ -339,6 +389,8 @@ async def export_text_bundle(
             "*.safetensors.index.json",
             "config.json",
             "tokenizer*",
+            "chat_template.json",
+            "*.jinja",
             "vocab.json",
             "merges.txt",
             "*.model",
@@ -443,9 +495,7 @@ async def export_text_bundle(
     )
 
     # ---- 7. Tokenizer ----
-    logging.info("Saving tokenizer...")
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    tokenizer.save_pretrained(str(bundle_path / "tokenizer"))
+    write_tokenizer(bundle_path / "tokenizer", str(model_dir))
 
     # ---- 8. metadata.json ----
     # Asset roles match Swift ModelBundle.ComponentKey: `main` (decoder),
@@ -864,21 +914,6 @@ async def export_vision_encoder(
 # ---------------------------------------------------------------------------
 
 
-def _find_repo_root() -> Path | None:
-    """Walk up to the workspace root (where pyproject.toml + python/ live)."""
-    d = Path(__file__).resolve().parent
-    while d != d.parent:
-        if (d / "pyproject.toml").exists() and (d / "python").exists():
-            return d
-        d = d.parent
-    return None
-
-
-def _default_output_dir() -> Path:
-    root = _find_repo_root()
-    return (root / "exports") if root is not None else Path("exports")
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coreai.vlm.export",
@@ -940,10 +975,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--platform",
+        choices=("macOS", "iOS"),
+        help="PaddleOCR export target (default: macOS)",
+    )
+    parser.add_argument(
         "--compression",
-        default="none",
-        help="Compression preset for the text decoder (e.g. '4bit', 'none'). "
-        "The vision encoder and embedding are always exported at full precision.",
+        default=None,
+        help="Compression preset for the text decoder (e.g. '4bit', 'none'; default 'none'). "
+        "The vision encoder and embedding are always exported at full precision. "
+        "PaddleOCR takes none, int8 (default) or int4, which also compress its vision "
+        "projector and embedding.",
     )
     parser.add_argument(
         "--verbose",
@@ -955,14 +997,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _run(spec: VLMSpec, args: argparse.Namespace) -> Path:
-    output_dir = Path(args.output_dir) if args.output_dir else _default_output_dir()
+    output_dir = Path(args.output_dir) if args.output_dir else default_export_dir()
     bundle_path = await export_text_bundle(
         spec,
         max_ctx=args.max_context_length,
         num_layers=args.num_layers,
         output_dir=output_dir,
         overwrite=args.overwrite,
-        compression=args.compression,
+        compression=args.compression or "none",
         include_debug_info=args.include_debug_info,
     )
     if not args.skip_vision:
@@ -1003,7 +1045,7 @@ def main() -> None:
             f"Available: {', '.join(SUPPORTED_MODELS)}. Run --list-models."
         )
 
-    bundle_path = asyncio.run(_run(spec, args))
+    bundle_path = spec.export(args, parser)
     print(f"\nExport complete: {bundle_path.resolve()}")
 
 

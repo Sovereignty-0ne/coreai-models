@@ -27,7 +27,6 @@ private func milliseconds(since start: ContinuousClock.Instant) -> Double {
 /// the same memory.
 private let pipelineDepth = 3
 private let averageExpectedPromptSize = 256
-private let temperatureTolerance: Double = 0.001
 
 /// MPSNDArray enforces 64-byte row-stride alignment on backing buffers.
 private let minimumMPSNDArrayBufferSize = 64
@@ -45,15 +44,25 @@ private let minimumMPSNDArrayBufferSize = 64
 final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable, Sendable {
     typealias ConfigType = ModelConfig
 
-    nonisolated(unsafe) private var engine: EngineImpl
+    nonisolated(unsafe) var engine: EngineImpl
 
     /// Token history for implicit prefix caching. Marked nonisolated(unsafe) because
     /// mutations are serialized by the generation lifecycle: generate() awaits any prior
     /// Task before starting, and the forwarding `async let` only appends tokens while
     /// runCompletion holds the engine lock. No concurrent writes are possible when the
     /// cancel-and-await contract is upheld.
-    nonisolated(unsafe) private var history = TokenHistory()
+    nonisolated(unsafe) var history = TokenHistory()
     nonisolated(unsafe) private(set) var lastPrefixHitCount: Int = 0
+
+    /// Earlier prompts' state by the exact tokens before it, or nil when off
+    /// (``EngineOptions/prefixCacheBytes``). Serialized as ``history`` is.
+    nonisolated(unsafe) var prefixTree: PrefixTree?
+    /// The tree's nodes for the current history's leading full chunks, in order: what is already
+    /// published, and the parent of the next chunk to publish.
+    nonisolated(unsafe) var publishedKeys: [PrefixTree.Key] = []
+    /// The tree's disk tier, when the options give it a directory and a budget.
+    let prefixStore: PrefixCacheStore?
+
     private let engineInUse = Atomic<Bool>(false)
     let config: ModelConfig
 
@@ -75,10 +84,37 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
         preparedModel: PreparedModel,
         options: EngineOptions = EngineOptions()
     ) async throws {
+        // A disk budget with nowhere to go, or no memory cache to go through, is a mistake in the options.
+        if options.prefixCacheDiskBytes > 0 {
+            guard options.prefixCacheBytes > 0 else {
+                throw InferenceRuntimeError.invalidArgument(
+                    "prefixCacheDiskBytes needs prefixCacheBytes too: chunks reach disk through the memory cache")
+            }
+            guard options.prefixCacheDirectory != nil else {
+                throw InferenceRuntimeError.invalidArgument("prefixCacheDiskBytes needs prefixCacheDirectory")
+            }
+        }
         let engine = try await EngineImpl(
             config: config, preparedModel: preparedModel, options: options)
+        let unsupported = engine.prefixCacheUnsupportedReason
+        let geometry = engine.prefixCacheGeometry(chunkTokens: Self.prefixChunkTokens)
         self.engine = engine
         self.config = config
+        if options.prefixCacheBytes > 0 {
+            if let unsupported {
+                CLILogger.log("prefix cache: off for this model: \(unsupported)")
+            } else {
+                prefixTree = PrefixTree(
+                    chunkTokens: Self.prefixChunkTokens, byteBudget: options.prefixCacheBytes)
+            }
+        }
+        if prefixTree != nil, options.prefixCacheDiskBytes > 0, let directory = options.prefixCacheDirectory {
+            prefixStore = PrefixCacheStore(
+                directory: directory, byteBudget: options.prefixCacheDiskBytes, geometry: geometry)
+        } else {
+            // The model can't use the cache at all, which the memory tier has logged.
+            prefixStore = nil
+        }
     }
 
     /// Atomically claim exclusive use of `engine`.
@@ -99,7 +135,7 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
     ///
     /// Returns `true` if the caller now holds it (and must call `releaseEngine`), `false` if
     /// another caller holds it.
-    private func tryAcquireEngine() -> Bool {
+    func tryAcquireEngine() -> Bool {
         let (exchanged, _) = engineInUse.compareExchange(
             expected: false,
             desired: true,
@@ -108,7 +144,7 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
         return exchanged
     }
 
-    private func releaseEngine() {
+    func releaseEngine() {
         engineInUse.store(false, ordering: .releasing)
     }
 
@@ -118,18 +154,19 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
         inferenceOptions: InferenceOptions
     ) async throws -> GenerationSequence {
         if inferenceOptions.returnsLogits {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "CoreAI pipelined engine does not support logits (GPU-side sampling). "
                     + "Use a sequential engine for constrained generation or evaluation."
             )
         }
         if inferenceOptions.forcedContinuation != nil {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "CoreAI pipelined engine does not support forcedContinuation (GPU-side sampling). "
                     + "Use a sequential engine for evaluation."
             )
         }
         try Self.rejectSeedIfUnsupported(samplingConfiguration)
+        try Self.rejectCPUBackend(samplingConfiguration)
 
         // Serialize: if a prior generation is still winding down (GPU drain),
         // cancel it and wait for the engine slot to be released.
@@ -156,6 +193,7 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                     self._generationTask.withLock { $0 = nil }
                 }
             }
+            var resumeAt: Int?
             do {
                 let (tokenStream, tokenContinuation) =
                     AsyncThrowingStream<InferenceEngine.TokenId, any Error>.makeStream()
@@ -164,62 +202,42 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                     tokenContinuation.finish()
                 }
 
-                // Implicit prefix caching: resolve input against history
-                var (commonPrefix, resolvedNewTokens) = self.history.resolve(input: input)
+                // Whatever this request discards, the prefix cache keeps.
+                await self.publishHistory()
 
-                // Detect TRUE divergence before backup (tokens actually differ)
-                let isDivergence = commonPrefix < input.count && commonPrefix < self.history.count
+                // Implicit prefix caching: resolve input against KV-valid history.
+                let resolved = Self.resolvePrefix(
+                    input: input,
+                    history: &self.history,
+                    processedTokenCount: self.engine.processedTokenCount,
+                    hasNonTruncatableStates: self.engine.hasNonTruncatableStates,
+                    ringCapacity: self.engine.slidingRingCapacity
+                )
+                // resolvePrefix trimmed the history to the resume cursor.
+                self.forgetPublished(beyond: self.history.count)
+                self.lastPrefixHitCount = resolved.prefixHitCount
 
-                // Pipelined decode yields the last token without processing it; cap to KV-valid range.
-                if commonPrefix > self.engine.processedTokenCount {
-                    commonPrefix = self.engine.processedTokenCount
-                    resolvedNewTokens = input[commonPrefix...]
-                    self.history.truncate(to: commonPrefix)
-                }
-
-                self.lastPrefixHitCount = commonPrefix
-
-                // Ensure at least 1 token for prefill (seeds the decode loop).
-                // Back up by 1 if the entire input is cached.
-                if resolvedNewTokens.isEmpty && commonPrefix > 0 {
-                    commonPrefix -= 1
-                    resolvedNewTokens = input[commonPrefix...]
-                }
-
-                if isDivergence {
-                    // Tokens differ — full reset (partial rewind corrupts buffer rotation)
-                    await self.engine.resetWhenIdle()
-                    self.history.clear()
-                    resolvedNewTokens = input[...]
-                    commonPrefix = 0
-                } else if self.engine.hasNonTruncatableStates {
-                    // Hybrid model: recurrent state can't be partially rewound.
-                    // Full reset and replay the entire prompt.
-                    if commonPrefix < self.engine.processedTokenCount {
+                if let resetTo = resolved.resetTo {
+                    if resetTo == 0 {
                         await self.engine.resetWhenIdle()
-                        self.history.clear()
-                        resolvedNewTokens = input[...]
-                        commonPrefix = 0
+                    } else {
+                        await self.engine.computeStream.currentWorkCompleted()
+                        self.engine.processedTokenCount = resetTo
+                        self.engine.step = resetTo
                     }
-                } else if !StateHandlerFactory.ringRewindIsSafe(
-                    from: self.engine.processedTokenCount, to: commonPrefix,
-                    ringCapacity: self.engine.slidingRingCapacity)
-                {
-                    // The ring has overwritten slots the rewound position reads: replay.
-                    await self.engine.resetWhenIdle()
-                    self.history.clear()
-                    resolvedNewTokens = input[...]
-                    commonPrefix = 0
-                    self.lastPrefixHitCount = 0
-                } else if commonPrefix < self.engine.processedTokenCount {
-                    // Pure extension — partial rewind (buffer phase preserved)
-                    await self.engine.computeStream.currentWorkCompleted()
-                    self.engine.processedTokenCount = commonPrefix
-                    self.engine.step = commonPrefix
-                    self.history.truncate(to: commonPrefix)
                 }
 
-                let newTokens = Array(resolvedNewTokens)
+                var newTokens = resolved.newTokens
+
+                // A longer prefix in the cache beats what the history kept.
+                if let restored = await self.restoreLongestPrefix(
+                    of: input, keeping: input.count - newTokens.count)
+                {
+                    newTokens = Array(input[restored...])
+                    self.lastPrefixHitCount = restored
+                }
+
+                self.planSnapshots(for: input)
 
                 async let forwarding: Void = {
                     do {
@@ -235,6 +253,9 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                         outputContinuation.finish(throwing: error)
                     }
                 }()
+
+                // Where this request found the engine, so a failure before it ran anything costs no reuse.
+                resumeAt = self.engine.processedTokenCount
 
                 // Track prefill tokens BEFORE runCompletion — the forwarding loop
                 // concurrently appends generated tokens, so prefill must come first.
@@ -253,10 +274,26 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                 await forwarding
                 stopReasonStore.setIfUnset(.maxTokens)
                 outputContinuation.finish()
+                // With the reply out, so the client doesn't wait: a server stopped before its next
+                // request still keeps this one on disk.
+                await self.publishHistory()
             } catch is CancellationError {
                 stopReasonStore.set(.cancelled)
                 outputContinuation.finish()
+                await self.publishHistory()
             } catch {
+                if let resumeAt, self.engine.processedTokenCount == resumeAt {
+                    // Refused before any step ran, such as a prompt past the context: what the engine
+                    // held before this request is still good.
+                    self.history.truncate(to: resumeAt)
+                    self.forgetPublished(beyond: resumeAt)
+                } else {
+                    // A failed step still counts its tokens, so the cache may not hold what the history
+                    // says: start over rather than reuse or publish any of it.
+                    await self.engine.resetWhenIdle()
+                    self.history.clear()
+                    self.forgetPublished(beyond: 0)
+                }
                 stopReasonStore.set(.error)
                 outputContinuation.finish(throwing: error)
             }
@@ -281,6 +318,7 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
         session: ConstrainedSessionHandle
     ) async throws -> InferenceTokenSequence {
         try Self.rejectSeedIfUnsupported(samplingConfiguration)
+        try Self.rejectCPUBackend(samplingConfiguration)
         // As in `generate`: a prior generation still winding down (its caller stopped reading) is
         // cancelled and waited for, so it is not mistaken for one still in use.
         if let priorTask = _generationTask.withLock({ $0 }) {
@@ -315,8 +353,10 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                     self._generationTask.withLock { $0 = nil }
                 }
             }
+            await self.publishHistory()
             self.engine.reset()
             self.history.clear()
+            self.forgetPublished(beyond: 0)
             do {
                 try await self.engine.runConstrainedCompletion(
                     prompt: input,
@@ -385,8 +425,10 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
             await engine.computeStream.currentWorkCompleted()
             guard tryAcquireEngine() else { return }
             defer { releaseEngine() }
+            await publishHistory()
             engine.reset()
             history.clear()
+            forgetPublished(beyond: 0)
         } else {
             // Partial reset: wait for generation to finish naturally, then rewind counter.
             // Do NOT cancel — cancelling corrupts the pipeline's double-buffer state.
@@ -412,6 +454,7 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
             engine.processedTokenCount = tokenIndex
             engine.step = tokenIndex
             history.truncate(to: tokenIndex)
+            forgetPublished(beyond: tokenIndex)
         }
     }
 
@@ -427,7 +470,22 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
 
     func validateSamplingStrategy(_ config: SamplingConfiguration) throws {
         // All sampling configurations are now supported by the GPU sampler:
-        // greedy, temperature, topK, topP, and minP.
+        // greedy, temperature, topK, topP, and minP. A CPU sampler backend is rejected here too, so
+        // callers learn before generating.
+        try Self.rejectCPUBackend(config)
+    }
+
+    /// Reject a request that names a CPU sampler backend.
+    ///
+    /// The engine samples on the GPU, so it can't honor `.reference` or `.bnns`. Fail loudly
+    /// rather than silently sampling with a different implementation.
+    static func rejectCPUBackend(_ config: SamplingConfiguration) throws {
+        if config.backend != .default {
+            throw InferenceRuntimeError.invalidArgument(
+                "The '\(config.backend.rawValue)' sampler backend is not supported on the GPU pipelined engine "
+                    + "(sampling runs on-GPU). Use a sequential or static-shape engine, or the default backend."
+            )
+        }
     }
 
     /// Reject a seeded request that reaches the GPU pipelined engine.
@@ -437,12 +495,45 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
     /// and returning non-reproducible tokens.
     static func rejectSeedIfUnsupported(_ config: SamplingConfiguration) throws {
         if config.seed != nil {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "Seeded/reproducible generation is not supported on the GPU pipelined engine "
                     + "(sampling runs on-GPU and cannot honor the seed). "
                     + "Use a sequential or static-shape engine for reproducible generation."
             )
         }
+    }
+
+    /// Resolve `input` against `history` and the KV-valid `processedTokenCount`, trimming
+    /// `history` to the resume cursor and returning the reset target (`nil` when continuing
+    /// in place), the uncached suffix to prefill, and the prefix hit count.
+    static func resolvePrefix(
+        input: [TokenId],
+        history: inout TokenHistory,
+        processedTokenCount: Int,
+        hasNonTruncatableStates: Bool,
+        ringCapacity: Int? = nil
+    ) -> (resetTo: Int?, newTokens: [TokenId], prefixHitCount: Int) {
+        // Pipelined decode yields the final sampled token without feeding it back into the model,
+        // so cap history to the KV-valid range before matching.
+        history.truncate(to: processedTokenCount)
+        let (commonPrefix, _) = history.resolve(input: input)
+        let plan = CoreAISequentialEngine.prefixResetPlan(
+            commonPrefix: commonPrefix,
+            historyCount: history.count,
+            processedTokenCount: processedTokenCount,
+            inputCount: input.count,
+            hasNonTruncatableStates: hasNonTruncatableStates,
+            ringCapacity: ringCapacity
+        )
+        if let resetTo = plan.resetTo {
+            if resetTo == 0 {
+                history.clear()
+            } else {
+                history.truncate(to: resetTo)
+            }
+        }
+        let resumeAt = plan.resetTo ?? processedTokenCount
+        return (plan.resetTo, Array(input[resumeAt...]), plan.prefixHitCount)
     }
 
     func warmup(queryLength: Int, sampling: SamplingConfiguration?) async throws {
@@ -570,7 +661,7 @@ final class PipelineGate: Sendable {
 
 // MARK: - Engine Implementation
 
-private struct EngineImpl: ~Copyable {
+struct EngineImpl: ~Copyable {
     var vocabSize: Int { config.vocabSize }
 
     static let maxJumpForwardTokens = 64
@@ -603,6 +694,9 @@ private struct EngineImpl: ~Copyable {
     // Descriptor layout
     let inputLayout: InputLayout
 
+    /// The `ngram_ids` input's buffers and decode kernel, for a graph that takes it.
+    let ngram: NgramPipelinedInputs?
+
     // Base descriptors for shape resolution (preferredStrides, not contiguous)
     let inputIdsBaseDesc: NDArrayDescriptor
     let positionIdsBaseDesc: NDArrayDescriptor
@@ -622,6 +716,11 @@ private struct EngineImpl: ~Copyable {
     // States 0/1 are KV cache; additional states handled by handler.
     var additionalStates: FixedMTLBufferState?
     var hasNonTruncatableStates: Bool
+    /// Whether KV pairs beyond the first live in ``additionalStates``, at full size.
+    let hasExtraGrowingStates: Bool
+    /// Whether a sliding-window state, other than a ring the KV cache keeps, lives in
+    /// ``additionalStates``.
+    let hasSlidingStates: Bool
 
     // Slots in the sliding ring, if any. Guards write-first `main` steps, and prefill chunks
     // break at ring boundaries.
@@ -632,14 +731,21 @@ private struct EngineImpl: ~Copyable {
 
     // GPU sampler — reuses MPSGraphSampler from MPSGraphSamplers.swift
     var cachedSampler: (any MPSGraphSampler)?
-    var cachedSamplerTemperature: Double?
+    var cachedSamplerConfig: SamplingConfiguration?
     var penaltyState: RepetitionPenaltyGPUState?
+    var additivePenaltyState: AdditivePenaltyGPUState?
     // No step using `penaltyState` is in flight; set by the end-of-generation sentinel and reset().
     var penaltyStateIdle = true
 
     // State
     var processedTokenCount: Int = 0
     var step: Int = 0
+
+    /// Where prefill should stop to snapshot the recurrent state, absolute positions in order.
+    /// Set before a prompt runs, for the prefix cache.
+    var snapshotPositions: [Int] = []
+    /// The recurrent states prefill saved at ``snapshotPositions``, in order.
+    var capturedSnapshots: [PendingSnapshot] = []
 
     // Backpressure gate — see PipelineGate doc-comment for the failure mode it prevents.
     // Capacity matches pipeline depth: {encode logits + sampler commit + optional KV-cache grow} in flight.
@@ -664,18 +770,19 @@ private struct EngineImpl: ~Copyable {
                 "Cannot find function '\(config.function)' in model")
         }
 
-        // Validate: 2 inputs, 1+ output, 2 states
-        guard descriptor.inputNames.count == 2 else {
+        // Validate: 2 inputs (3 with `ngram_ids`), 1+ output, 2+ states (KV pair + any persistent states)
+        let ngramInput = try NgramHasher.resolve(descriptor: descriptor, config: config.ngramHash)
+        guard descriptor.inputNames.count == (ngramInput == nil ? 2 : 3) else {
             throw InferenceRuntimeError.invalidInputType(
-                "Expected 2 inputs, got \(descriptor.inputNames.count): \(descriptor.inputNames)")
+                "Expected 2 inputs (3 with ngram_ids), got \(descriptor.inputNames.count): \(descriptor.inputNames)")
         }
         guard descriptor.outputNames.count >= 1 else {
             throw InferenceRuntimeError.invalidOutputType(
                 "Expected at least 1 output, got \(descriptor.outputNames.count)")
         }
-        guard descriptor.stateNames.count >= 2 && descriptor.stateNames.count <= 4 else {
+        guard descriptor.stateNames.count >= 2 else {
             throw InferenceRuntimeError.invalidOutputType(
-                "Expected 2–4 states, got \(descriptor.stateNames.count): \(descriptor.stateNames)"
+                "Expected at least 2 states, got \(descriptor.stateNames.count): \(descriptor.stateNames)"
             )
         }
 
@@ -702,10 +809,18 @@ private struct EngineImpl: ~Copyable {
         // Additional growing states beyond the primary pair
         let extraGrowingNames = Array(growingNames.dropFirst(2))
 
+        // Load the prefill graph first: the input layout plans prefill on it only if it is loaded.
+        let prefillFn = try loadPrefillGraph(
+            from: model, matching: descriptor, mainName: config.function, policy: options.prefillGraphPolicy,
+            weightBytes: preparedModel.weightBytes)
+        if prefillFn != nil {
+            CLILogger.log("Found '\(prefillGraphFunctionName)' graph — prefill skips the LM head")
+        }
+
         // Analyze descriptor for name resolution and shape policy
         let layout = try InputLayout.analyze(
             model: model, functionName: config.function, config: config,
-            useCompactPositionIds: false)
+            hasPrefillGraph: prefillFn != nil, useCompactPositionIds: false)
         let inputIdsName = layout.inputIdsName
         let positionIdsName = layout.positionIdsName
         let logitsOutputName = layout.logitsName
@@ -812,11 +927,6 @@ private struct EngineImpl: ~Copyable {
         // Without a prefill graph, prefill runs through `function` exactly as before.
         let prefillMaxQueryLen = prefillQueryLength(
             prefillChunkSize: config.prefillChunkSize, maxContextLength: config.maxContextLength)
-        let prefillFn = try loadPrefillGraph(
-            from: model, matching: descriptor, mainName: config.function)
-        if prefillFn != nil {
-            CLILogger.log("Found '\(prefillGraphFunctionName)' graph — prefill skips the LM head")
-        }
 
         // Create growing logits buffer (reuses TensorStorage+CoreAI.swift).
         // Static-logits bundles (S=1 GDN) must match the fixed dim; dynamic models
@@ -839,6 +949,12 @@ private struct EngineImpl: ~Copyable {
             maxCapacity: logitsMaxCapacity,
             initialCapacity: logitsInitialCapacity
         )
+
+        let ngramInputs = try ngramInput.map {
+            try NgramPipelinedInputs(
+                device: device, hasher: $0.hasher, descriptor: $0.descriptor,
+                maxContextLength: config.maxContextLength)
+        }
 
         // Load inference function
         guard let fn = try model.loadFunction(named: config.function) else {
@@ -875,6 +991,7 @@ private struct EngineImpl: ~Copyable {
         self.keyCacheScalarType = keyCacheDesc.scalarType
         self.valueCacheScalarType = valueCacheDesc.scalarType
         self.inputLayout = layout
+        self.ngram = ngramInputs
         self.inputIdsBaseDesc = inputIdsDesc
         self.positionIdsBaseDesc = posIdsDesc
         self.logitsBaseDesc = logitsDesc
@@ -885,42 +1002,31 @@ private struct EngineImpl: ~Copyable {
         self.kvCache = kvCacheLocal
         self.additionalStates = additionalStatesLocal
         self.hasNonTruncatableStates = classified.contains(where: { $0.kind == .fixed })
+        self.hasExtraGrowingStates = !extraGrowingNames.isEmpty
+        self.hasSlidingStates = classified.contains(where: { $0.kind == .slidingCache })
         self.slidingRingCapacity = StateHandlerFactory.slidingRingCapacity(
             classified: classified, descriptor: descriptor)
         self.logits = logitsRef
         self.cachedSampler = nil
-        self.cachedSamplerTemperature = nil
+        self.cachedSamplerConfig = nil
+        self.penaltyState = nil
+        self.additivePenaltyState = nil
 
         CLILogger.log("CoreAI pipelined engine initialized — Vocab: \(config.vocabSize)")
     }
 
     // MARK: - Sampler
 
+    /// Returns the cached sampler when `config` matches the one it was built for, else builds a
+    /// new one. Steps already in flight keep the sampler they were given.
     private mutating func getOrCreateSampler(for config: SamplingConfiguration) throws -> any MPSGraphSampler {
         let config = config.normalized()
-        let temperature = config.temperature
-
-        if let existingSampler = cachedSampler, let existingTemp = cachedSamplerTemperature {
-            let existingIsGreedy = existingTemp == 0
-            let requestedIsGreedy = temperature == 0
-
-            if existingIsGreedy != requestedIsGreedy {
-                throw InferenceRuntimeError.genericError(
-                    "Sampling configuration changed mid-generation. Call reset() first.")
-            }
-            if !existingIsGreedy && !requestedIsGreedy
-                && abs(existingTemp - temperature) > temperatureTolerance
-            {
-                throw InferenceRuntimeError.genericError(
-                    "Temperature changed mid-generation (\(existingTemp) -> \(temperature)). Call reset() first.")
-            }
-            // The penalty stage is compiled into the graph; rebuild when this request needs it.
-            let cachedPenaltyEnabled = (existingSampler as? MPSGraphCompositeSampler)?.penaltyEnabled ?? false
-            if cachedPenaltyEnabled || !config.needsRepetitionPenalty {
-                return existingSampler
-            }
+        if let cachedSampler, cachedSamplerConfig == config {
+            return cachedSampler
         }
 
+        // The repetition-penalty stage is compiled into the composite graph only; the argmax
+        // sampler has none (it does have the additive frequency/presence/logit-bias stage).
         if config.needsRepetitionPenalty && config.temperature == 0 {
             throw InferenceRuntimeError.invalidArgument(
                 "Repetition penalty with greedy sampling is not supported on pipelined engine. "
@@ -933,7 +1039,7 @@ private struct EngineImpl: ~Copyable {
             config: config
         )
         cachedSampler = newSampler
-        cachedSamplerTemperature = temperature
+        cachedSamplerConfig = config
         return newSampler
     }
 
@@ -946,7 +1052,8 @@ private struct EngineImpl: ~Copyable {
     private mutating func encodeGraphStep(
         tokens: some Collection<Int32>, queryLength: Int, currentStep: Int
     ) async throws -> (logitsBuffer: MTLBuffer, logitsOffset: Int) {
-        // The strides first: they can throw, and nothing after them can until the encode.
+        // Resolve the strides first: they can throw. Before the encode, only queuing the n-gram ids
+        // kernel can also throw, and it runs before the gate slot is taken.
         let posLength = processedTokenCount + queryLength
         let tokenShape = [1, queryLength]
         let tokenStrides = try resolvedStrides(descriptor: inputIdsBaseDesc, shape: tokenShape)
@@ -954,6 +1061,7 @@ private struct EngineImpl: ~Copyable {
         let posStrides = try resolvedStrides(descriptor: positionIdsBaseDesc, shape: posShape)
         let logitsShape = [1, queryLength, vocabSize]
         let logitsStrides = try resolvedStrides(descriptor: logitsBaseDesc, shape: logitsShape)
+        let ngramStrides = try ngram?.strides(queryLength: queryLength)
 
         // PrepareStep: write tokens + build views
         let prepareSpan = InstrumentsProfiler.beginPrepareStep(
@@ -1004,10 +1112,23 @@ private struct EngineImpl: ~Copyable {
             strides: posStrides
         )
 
-        let asyncInputs: [String: InferenceFunction.AsyncValue] = [
+        var asyncInputs: [String: InferenceFunction.AsyncValue] = [
             inputIdsName: tokenValue,
             positionIdsName: posValue,
         ]
+        if let ngram, let ngramStrides {
+            if tokens.isEmpty {
+                // Decode: the token is still on the GPU, in the buffer `tokenValue` reads. The kernel
+                // follows the previous step's sampler on the queue and precedes this graph call.
+                try ngram.encodeDecodeStep(
+                    sampledTokenIn: decodeOutputBuffers[(step + pipelineDepth - 1) % pipelineDepth],
+                    at: processedTokenCount, on: pipelineQueue)
+            } else {
+                ngram.writeIDs(of: tokens, at: processedTokenCount)
+            }
+            asyncInputs[NgramHasher.inputName] = ngram.value(
+                at: processedTokenCount, queryLength: queryLength, strides: ngramStrides)
+        }
 
         // Build States as AsyncMutableValue (KV cache, in-place update)
         let keyBuffer = kvCache.keyBinding.metalBuffer
@@ -1109,7 +1230,7 @@ private struct EngineImpl: ~Copyable {
         let localGPUSampler = gpuSampler
         let outputBuffer = decodeOutputBuffers[step % pipelineDepth]
         let samplerStrategy = gpuSampler is MPSGraphArgmaxSampler ? "GPU-argmax" : "GPU-composite"
-        let samplerTemperature = cachedSamplerTemperature ?? 0.0
+        let samplerTemperature = cachedSamplerConfig?.temperature ?? 0.0
 
         let sampleSpan = InstrumentsProfiler.beginSampleEncoding(
             step: currentStep, strategy: samplerStrategy, temperature: samplerTemperature)
@@ -1117,10 +1238,12 @@ private struct EngineImpl: ~Copyable {
         let queue = pipelineQueue
         let localInFlightGate = inFlightGate
         let localPenaltyState = penaltyState
+        let localAdditiveState = additivePenaltyState
         let localGPUErrors = gpuErrors
         let completionCallback: (Int32, Error?) -> Void = { nextToken, error in
-            // Update penalty state BEFORE releasing the gate.
+            // Update penalty/additive state BEFORE releasing the gate.
             localPenaltyState?.recordToken(nextToken)
+            localAdditiveState?.recordToken(nextToken)
             // Release the pipeline slot acquired before encode. Happens on
             // Metal's callback thread — PipelineGate.release() is thread-safe.
             localInFlightGate.release()
@@ -1138,17 +1261,34 @@ private struct EngineImpl: ~Copyable {
         }
 
         do {
-            // Use penalty-aware path for decode steps when penalty is active.
-            if queryLength == 1, let state = penaltyState,
-                let compositeSampler = localGPUSampler as? MPSGraphCompositeSampler,
-                compositeSampler.penaltyEnabled
+            if queryLength == 1, let compositeSampler = localGPUSampler as? MPSGraphCompositeSampler,
+                compositeSampler.penaltyEnabled || compositeSampler.additiveEnabled
             {
-                let penaltyBuf = state.buffer(forStep: currentStep)
+                // Composite decode with repetition penalty and/or additive delta. Each buffer is
+                // fetched only when used, so its slot's queued increments are consumed exactly once.
+                let penaltyBuf = compositeSampler.penaltyEnabled ? penaltyState?.buffer(forStep: currentStep) : nil
+                let additiveBuf =
+                    compositeSampler.additiveEnabled ? additivePenaltyState?.buffer(forStep: currentStep) : nil
                 compositeSampler.encode(
                     to: queue,
                     logitsBuffer: samplerLogitsBuffer,
                     logitsOffset: logitsOffset,
                     penaltyBuffer: penaltyBuf,
+                    additiveBuffer: additiveBuf,
+                    outputBuffer: outputBuffer,
+                    outputOffset: 0,
+                    completion: completionCallback
+                )
+            } else if queryLength == 1, let argmaxSampler = localGPUSampler as? MPSGraphArgmaxSampler,
+                argmaxSampler.additiveEnabled
+            {
+                // Greedy decode with an additive delta (frequency/presence penalty + logit bias).
+                let additiveBuf = additivePenaltyState?.buffer(forStep: currentStep)
+                argmaxSampler.encode(
+                    to: queue,
+                    logitsBuffer: samplerLogitsBuffer,
+                    logitsOffset: logitsOffset,
+                    additiveBuffer: additiveBuf,
                     outputBuffer: outputBuffer,
                     outputOffset: 0,
                     completion: completionCallback
@@ -1158,6 +1298,36 @@ private struct EngineImpl: ~Copyable {
                     to: queue,
                     logitsBuffer: samplerLogitsBuffer,
                     logitsOffset: logitsOffset,
+                    outputBuffer: outputBuffer,
+                    outputOffset: 0,
+                    completion: completionCallback
+                )
+            } else if let compositeSampler = localGPUSampler as? MPSGraphCompositeSampler,
+                compositeSampler.additiveEnabled
+            {
+                // Prefill's first token with an additive delta (composite path). The multiplicative
+                // repetition penalty is intentionally not applied during prefill, matching the
+                // existing behavior; the additive delta at this point is just the static bias.
+                let additiveBuf = additivePenaltyState?.buffer(forStep: currentStep)
+                compositeSampler.encodeWithSlice(
+                    to: queue,
+                    logitsBuffer: samplerLogitsBuffer,
+                    queryLength: actualTokenCount,
+                    additiveBuffer: additiveBuf,
+                    outputBuffer: outputBuffer,
+                    outputOffset: 0,
+                    completion: completionCallback
+                )
+            } else if let argmaxSampler = localGPUSampler as? MPSGraphArgmaxSampler,
+                argmaxSampler.additiveEnabled
+            {
+                // Prefill's first token with an additive delta (greedy path).
+                let additiveBuf = additivePenaltyState?.buffer(forStep: currentStep)
+                argmaxSampler.encodeWithSlice(
+                    to: queue,
+                    logitsBuffer: samplerLogitsBuffer,
+                    queryLength: actualTokenCount,
+                    additiveBuffer: additiveBuf,
                     outputBuffer: outputBuffer,
                     outputOffset: 0,
                     completion: completionCallback
@@ -1282,14 +1452,34 @@ private struct EngineImpl: ~Copyable {
             vocabSize: config.vocabSize,
             pipelineDepth: pipelineDepth,
             penalty: sampler.needsRepetitionPenalty ? sampler.repetitionPenalty : nil,
-            windowSize: sampler.repetitionPenaltyWindow
+            // nil window means "all history" (SamplingConfiguration contract); the GPU ring is
+            // fixed-size, so size it to the max possible history to match the CPU path.
+            windowSize: sampler.repetitionPenaltyWindow ?? config.maxContextLength
         )
+        // Additive penalties keep per-generation history too. The delta baseline carries this
+        // request's logit bias, so build it fresh; steps still in flight hold their own reference.
+        additivePenaltyState =
+            sampler.needsAdditiveLogitProcessing
+            ? try AdditivePenaltyGPUState(
+                device: device,
+                vocabSize: config.vocabSize,
+                pipelineDepth: pipelineDepth,
+                frequencyPenalty: sampler.frequencyPenalty ?? 0,
+                presencePenalty: sampler.presencePenalty ?? 0,
+                logitBias: sampler.logitBias,
+                windowSize: sampler.repetitionPenaltyWindow ?? config.maxContextLength
+            )
+            : nil
         penaltyStateIdle = false
 
         // Prefill the prompt, then sample from the tokens prefill left behind.
         // Skip it entirely if the prompt is empty (prefix-cached continuation).
         if !prompt.isEmpty {
+            let prefillStart = processedTokenCount
             let prefillTokens = try await prefill(prompt: prompt)
+            // The next step reads the KV and recurrent state these chunks wrote. Wait for them
+            // first, or the step can read state the prefill has not finished writing.
+            await awaitPrefillWrites(since: prefillStart)
 
             // Process the remaining prompt tokens with sampling
             try await _encodeNextStepGPU(
@@ -1370,22 +1560,11 @@ private struct EngineImpl: ~Copyable {
         let totalNeeded = prompt.count + maxTokens
         try kvCache.ensureCapacity(forContextLength: totalNeeded, queue: pipelineQueue)
 
-        // Prefill prompt (unconstrained -- grammar doesn't constrain the prompt)
-        let prefillTokens: [Int32]
-        if slidingRingCapacity != nil {
-            // Ring models take the plain prefill path, which never runs a multi-token
-            // write-first step past the ring.
-            prefillTokens = Array(try await prefill(prompt: prompt))
-        } else if case .chunk(let threshold, _) = inputLayout.prefillPolicy,
-            prompt.count > threshold
-        {
-            let remaining = try await processChunkedInput(tokens: prompt)
-            prefillTokens = Array(remaining)
-        } else {
-            prefillTokens = prompt
-        }
-
-        try logits.ensureCapacity(forContextLength: max(1, prefillTokens.count))
+        // The grammar starts after the prompt, so the prompt prefills as it does in runCompletion.
+        let prefillStart = processedTokenCount
+        let prefillTokens = Array(try await prefill(prompt: prompt))
+        // The sampling step below reads the state those chunks wrote (see runCompletion).
+        await awaitPrefillWrites(since: prefillStart)
 
         // Fill initial bitmask — the first generated token must also be constrained
         // (e.g. JSON schema requires '{' as first character, not '<think>')
@@ -1458,7 +1637,9 @@ private struct EngineImpl: ~Copyable {
                     StateHandlerFactory.writeFirstStepEvicts(
                         offset: processedTokenCount, queryLength: jumpStep.count, ringCapacity: ring)
                 {
+                    let prefillStart = processedTokenCount
                     jumpStep = Array(try await prefill(prompt: jumpStep))
+                    await awaitPrefillWrites(since: prefillStart)
                 }
 
                 lastToken = try await withCheckedThrowingContinuation { cont in
@@ -1630,10 +1811,23 @@ private struct EngineImpl: ~Copyable {
             strides: posStrides
         )
 
-        let asyncInputs: [String: InferenceFunction.AsyncValue] = [
+        var asyncInputs: [String: InferenceFunction.AsyncValue] = [
             inputIdsName: tokenValue,
             positionIdsName: posValue,
         ]
+        if let ngram {
+            let ngramStrides = try ngram.strides(queryLength: queryLength)
+            if tokens.isEmpty {
+                // Decode: the loop waited for the previous step's sample, which its sampler left at the
+                // start of the token buffer, where `tokenValue` reads it.
+                let sampled = inputTokensBuffer.contents().bindMemory(to: Int32.self, capacity: 1)[0]
+                ngram.writeIDs(of: [sampled], at: processedTokenCount)
+            } else {
+                ngram.writeIDs(of: tokens, at: processedTokenCount)
+            }
+            asyncInputs[NgramHasher.inputName] = ngram.value(
+                at: processedTokenCount, queryLength: queryLength, strides: ngramStrides)
+        }
 
         let keyBuffer = kvCache.keyBinding.metalBuffer
         let keyShape = kvCache.keyBinding.layout.shape
@@ -1658,6 +1852,8 @@ private struct EngineImpl: ~Copyable {
         additionalStates?.bind(into: &asyncStates)
 
         // Safe: constrained loop awaits each token before encoding the next step, so logits are consumed before overwrite.
+        // A jump-forward step writes a logits row for each of its tokens.
+        try logits.ensureCapacity(forContextLength: queryLength)
         let logitsBuffer = logits.metalBuffer
         let logitsShape = [1, queryLength, vocabSize]
         let logitsStrides = try resolvedStrides(descriptor: logitsBaseDesc, shape: logitsShape)
@@ -1724,13 +1920,14 @@ private struct EngineImpl: ~Copyable {
     private mutating func prefill(prompt: [Int32]) async throws -> ArraySlice<Int32> {
         if prefillFunction != nil {
             var head = prompt.dropLast()
-            for chunk in prefillChunkSizes(
+            let plan = prefillChunkSizes(
                 tokenCount: prompt.count, chunkSize: prefillMaxQueryLength,
                 heldBack: prefillHeldBackTokens(hasPrefillGraph: true),
                 startOffset: processedTokenCount, ringCapacity: slidingRingCapacity)
-            {
+            for chunk in splittingAtStops(plan, stepTokens: prefillMaxQueryLength) {
                 try await _encodeChunk(tokens: Array(head.prefix(chunk)))
                 head = head.dropFirst(chunk)
+                await snapshotIfDue()
             }
             return prompt.suffix(1)
         }
@@ -1755,6 +1952,21 @@ private struct EngineImpl: ~Copyable {
             return try await processChunkedInput(tokens: prompt)
         }
 
+        // One step would carry the whole prompt, but a recurrent model stops where every run of it does.
+        var prompt = prompt[...]
+        if hasNonTruncatableStates {
+            let start = processedTokenCount
+            for stop in PrefixSnapshotPlan.stops(
+                after: start, before: start + prompt.count, stepTokens: prefillChunkSize)
+            {
+                let head = stop - processedTokenCount
+                try logits.ensureCapacity(forContextLength: head)
+                try await _encodeChunk(tokens: Array(prompt.prefix(head)))
+                prompt = prompt.dropFirst(head)
+                await snapshotIfDue()
+            }
+        }
+
         if try logits.ensureCapacity(forContextLength: max(1, prompt.count)) {
             let fmt = ByteCountFormatter()
             fmt.countStyle = .memory
@@ -1762,7 +1974,14 @@ private struct EngineImpl: ~Copyable {
                 "Logits buffer grew to capacity \(logits.currentCapacity) (\(fmt.string(fromByteCount: Int64(logits.currentByteCount))))"
             )
         }
-        return prompt[...]
+        return prompt
+    }
+
+    /// Waits for the prefill chunks encoded since `start`, if any, before a step that reads their state.
+    /// A prefill that encoded nothing (one token, or the sampled tail alone) leaves the count unchanged.
+    private func awaitPrefillWrites(since start: Int) async {
+        guard processedTokenCount != start else { return }
+        await computeStream.currentWorkCompleted()
     }
 
     /// Chunk size for prefill through `function`.
@@ -1778,12 +1997,15 @@ private struct EngineImpl: ~Copyable {
         try logits.ensureCapacity(forContextLength: chunkSize)
 
         // Every chunk but the last is encoded here; the last carries the logits.
-        let plan = prefillChunkSizes(
-            tokenCount: tokens.count, chunkSize: chunkSize, heldBack: 0,
-            startOffset: processedTokenCount, ringCapacity: slidingRingCapacity)
+        let plan = splittingAtStops(
+            prefillChunkSizes(
+                tokenCount: tokens.count, chunkSize: chunkSize, heldBack: 0,
+                startOffset: processedTokenCount, ringCapacity: slidingRingCapacity),
+            stepTokens: chunkSize)
         for size in plan.dropLast() {
             try await _encodeChunk(tokens: Array(remainingTokens.prefix(size)))
             remainingTokens = remainingTokens.dropFirst(size)
+            await snapshotIfDue()
         }
 
         return remainingTokens
@@ -1831,9 +2053,15 @@ private struct EngineImpl: ~Copyable {
             unsafeBuffer: cachePosBuffer, byteOffset: 0,
             scalarType: .int32, shape: posShape, strides: posStrides)
 
-        let asyncInputs: [String: InferenceFunction.AsyncValue] = [
+        var asyncInputs: [String: InferenceFunction.AsyncValue] = [
             inputIdsName: tokenValue, positionIdsName: posValue,
         ]
+        if let ngram {
+            let ngramStrides = try ngram.strides(queryLength: queryLength)
+            ngram.writeIDs(of: tokens, at: processedTokenCount)
+            asyncInputs[NgramHasher.inputName] = ngram.value(
+                at: processedTokenCount, queryLength: queryLength, strides: ngramStrides)
+        }
 
         let keyBuffer = kvCache.keyBinding.metalBuffer
         let keyShape = kvCache.keyBinding.layout.shape
@@ -1886,12 +2114,15 @@ private struct EngineImpl: ~Copyable {
         processedTokenCount = 0
         step = 0
         cachedSampler = nil
-        cachedSamplerTemperature = nil
+        cachedSamplerConfig = nil
         // Steps still in flight hold their own reference.
         penaltyState = nil
         penaltyStateIdle = true
+        additivePenaltyState = nil
         // Zero SSM states so the next conversation starts from a clean slate.
         additionalStates?.reset()
+        snapshotPositions = []
+        capturedSnapshots = []
         span.end()
     }
 
@@ -1961,9 +2192,14 @@ private struct EngineImpl: ~Copyable {
             let posValue = unsafe InferenceFunction.AsyncValue(
                 unsafeBuffer: cachePosBuffer, byteOffset: 0,
                 scalarType: .int32, shape: pShape, strides: pStrides)
-            let asyncInputs: [String: InferenceFunction.AsyncValue] = [
+            var asyncInputs: [String: InferenceFunction.AsyncValue] = [
                 inputIdsName: tokenValue, positionIdsName: posValue,
             ]
+            if let ngram {
+                ngram.writeWarmupIDs(count: shape)
+                asyncInputs[NgramHasher.inputName] = ngram.value(
+                    at: 0, queryLength: shape, strides: try ngram.strides(queryLength: shape))
+            }
 
             let keyBuffer = kvCache.keyBinding.metalBuffer
             let kShape = kvCache.keyBinding.layout.shape

@@ -42,7 +42,7 @@ from coreai_models._constants import (
     SLIDING_VALUE_CACHE_NAME,
     VALUE_CACHE_NAME,
 )
-from coreai_models.hub import BackendName, get_backend, resolve_download_id
+from coreai_models.hub import BackendName, resolve_checkpoint_dir
 from coreai_models.models.base import (
     BaseForCausalLM,
     TraceSpec,
@@ -370,8 +370,9 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         """Load text decoder weights shard-by-shard, skipping the vision encoder."""
         import re
 
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path,
+            backend,
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
 
@@ -766,8 +767,13 @@ class MuseGlimmerModelEmbeddings(nn.Module):
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
 
         for idx, layer in enumerate(self.layers):
-            layer.self_attn.cache_slot_idx = idx
-            layer.self_attn.is_sliding = False
+            attention = layer.self_attn
+            attention.cache_slot_idx = idx
+            if attention.is_sliding:
+                # This variant uses the global cache without a sliding mask. Keep
+                # multi-token prefill causal after disabling the sliding path.
+                attention.sdpa = SDPA(is_causal=True)
+                attention.is_sliding = False
 
     def forward(
         self,
@@ -847,8 +853,9 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
         """Load text decoder weights shard-by-shard, skipping vision encoder and embed_tokens."""
         import re
 
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path,
+            backend,
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
 
